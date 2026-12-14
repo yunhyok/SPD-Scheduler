@@ -97,6 +97,7 @@ internal static class DiskGateTests
     {
         var result = EvaluateCounters([("_Total", 0, 90), ("0 C:", 0, 99), ("1 D:", 1, 1)]);
         Check.Equal(99d, result.ActivePercent, "An idle disk or aggregate must not dilute the busy disk");
+        Check.That(result.Detail.Contains("0 C: ") && !result.Detail.Contains("::"), "Drive names need one separator");
         foreach (var bad in new[] { ("1 D:", 2U, 50d), ("1 D:", 0U, double.NaN), ("1 D:", 0U, -1d), ("1 D:", 0U, 101d) })
             Check.That(double.IsNaN(EvaluateCounters([("0 C:", 0, 99), bad]).ActivePercent), "One unreadable disk invalidates the observation");
         Check.That(double.IsNaN(EvaluateCounters([("_Total", 0, 90)]).ActivePercent), "Aggregate alone cannot prove disk idle");

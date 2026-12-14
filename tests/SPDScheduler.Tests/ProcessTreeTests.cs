@@ -73,7 +73,8 @@ internal static class ProcessTreeTests
         var root = Sample(100, 1, 10, "PowerSI.exe");
         var child = Sample(101, 100, 20);
         Select(probe, [root, child]);
-        Check.Equal(child, Select(probe, [child]).Processes.Single(), "A validated live child must remain observed after its parent exits");
+        Check.Equal(child with { SimulationRoot = root.Identity }, Select(probe, [child]).Processes.Single(),
+            "A validated live child must retain the exact root after its parent exits");
         var reused = Sample(101, 1, 40, "unrelated.exe");
         var snapshot = Select(probe, [reused, Sample(102, 101, 50)]);
         Check.That(snapshot.Complete && snapshot.Processes.Count == 0, "A reused child PID must lose its old ownership and descendants");
@@ -95,7 +96,8 @@ internal static class ProcessTreeTests
         Select(probe, [root, child]);
         Check.That(!Select(probe, [child], _ => throw new IOException("Synthetic unreadable orphan")).Complete,
             "An unreadable known orphan must block launch");
-        Check.Equal(child, Select(probe, [child]).Processes.Single(), "Temporary unreadability must preserve the known orphan identity");
+        Check.Equal(child with { SimulationRoot = root.Identity }, Select(probe, [child]).Processes.Single(),
+            "Temporary unreadability must preserve the known orphan identity and ancestry");
     }
 
     private static void WindowsErrorReporting()
@@ -114,7 +116,7 @@ internal static class ProcessTreeTests
             return Reporter(sample.Identity.ImagePath) ? null : sample;
         });
         Check.That(Reporter(Path.Combine(Environment.SystemDirectory, "WerFaultSecure.exe")) &&
-            snapshot.Complete && snapshot.Processes.SequenceEqual(new[] { dc, solver }),
+            snapshot.Complete && snapshot.Processes.SequenceEqual(new[] { dc, solver with { SimulationRoot = dc.Identity } }),
             "The GUI and non-system lookalike remain monitored, including when a report's own children are protected");
         var gate = new IdleGate();
         var settings = new AppSettings();

@@ -452,6 +452,7 @@ public sealed class SchedulerEngine
         }
         var observation = await _runner.InspectAsync(job, Settings, snapshot, cancellationToken);
         _ownedObservationDetail = observation.Detail;
+        if (observation.SaveConfirmed) run.SaveConfirmedAt ??= _clock.GetUtcNow();
         if (!observation.ProcessAlive) _resolved.Add(job.Id);
         StatusText = observation.Detail;
         switch (observation.Stage)
@@ -486,15 +487,31 @@ public sealed class SchedulerEngine
                     Save();
                 }
                 // Token writing is idempotent, including a crash between persist and delivery.
-                await _runner.RequestSaveAndExitAsync(job, cancellationToken);
+                try { await _runner.RequestSaveAndExitAsync(job, cancellationToken); }
+                catch (CompletionChangedException ex)
+                {
+                    run.SaveRequested = false;
+                    job.Status = JobStatus.Running;
+                    StatusText = _ownedObservationDetail = ex.Message;
+                }
                 break;
             case RunStage.Saving:
+                if (observation.SaveConfirmed && _clock.GetUtcNow() - run.SaveConfirmedAt >= TimeSpan.FromMinutes(2))
+                {
+                    Attention(job, observation.Detail + " · 종료 여부를 계속 확인합니다. 작업 상세에서 실행 정보를 확인하세요.", pauseQueue: false);
+                    break;
+                }
                 job.Status = JobStatus.Saving;
                 job.LastError = null;
                 break;
             case RunStage.Succeeded:
                 if (observation.ProcessAlive) Attention(job, "저장 후 시뮬레이션/solver 종료가 확인되지 않았습니다.");
-                else if (!disk.CanStart) StatusText = _ownedObservationDetail = "저장·종료 확인 · " + disk.Reason;
+                else if (!disk.CanStart)
+                {
+                    job.Status = JobStatus.Saving;
+                    job.LastError = null;
+                    StatusText = _ownedObservationDetail = "저장·종료 확인 · " + disk.Reason;
+                }
                 else Finish(job, true, observation.Detail);
                 break;
             case RunStage.StartFailed:
@@ -565,6 +582,7 @@ public sealed class SchedulerEngine
         {
             lines.Add($"실행 ID: {job.Run?.Id.ToString() ?? "없음"} · 작업 상태: {job.Status} · PID: {job.Run?.Process?.Pid.ToString() ?? "없음"}");
             if (job.Run is not { } run) continue;
+            if (run.SaveConfirmedAt is { } saved) lines.Add($"저장 확인: {saved.ToLocalTime():yyyy-MM-dd HH:mm:ss zzz} · 프로세스 종료와 디스크 상태 확인 중");
             var identities = run.Children.ToHashSet();
             if (run.Process is not null) identities.Add(run.Process);
             foreach (var identity in identities.OrderBy(identity => identity.Pid))
@@ -575,9 +593,13 @@ public sealed class SchedulerEngine
                     lines.Add($"PID {identity.Pid} · {Path.GetFileName(identity.ImagePath)} · 직전 측정 후 시작됨");
                     continue;
                 }
-                lines.Add(sample is null ? $"PID {identity.Pid} · 이번 관측에 없음{(snapshot?.Complete == true ? "" : " (종료 여부 확인 불가)")}" :
-                    $"PID {identity.Pid} · {Path.GetFileName(identity.ImagePath)} · 부모 PID {sample.ParentPid} · 상태 {sample.Signal} · 접근 {(sample.Accessible ? "가능" : "불가")}\r\n  근거: {sample.Evidence ?? "없음"}");
+                string role = identity == run.Process ? "실행" : "하위";
+                lines.Add(sample is null ? $"{role} PID {identity.Pid} · 이번 관측에 없음{(snapshot?.Complete == true ? "" : " (종료 여부 확인 불가)")}" :
+                    $"{role} PID {identity.Pid} · {Path.GetFileName(identity.ImagePath)} · 부모 PID {sample.ParentPid} · 시작 {identity.StartedAt.ToLocalTime():MM-dd HH:mm:ss} · 상태 {sample.Signal} · 접근 {(sample.Accessible ? "가능" : "불가")}\r\n  근거: {sample.Evidence ?? "없음"}");
             }
+            if (snapshot != null)
+                foreach (var other in snapshot.Processes.Where(p => p.Identity.IsSimulationGui && !identities.Contains(p.Identity)))
+                    lines.Add($"다른 창 PID {other.Identity.Pid} · {Path.GetFileName(other.Identity.ImagePath)} · 부모 PID {other.ParentPid} · 상태 {other.Signal} · 이 작업의 제어 대상에서 제외");
         }
         return string.Join("\r\n", lines);
     }

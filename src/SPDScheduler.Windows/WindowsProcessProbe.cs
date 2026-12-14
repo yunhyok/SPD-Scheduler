@@ -9,7 +9,7 @@ namespace SPDScheduler.Windows;
 
 public sealed class WindowsProcessProbe : IProcessProbe
 {
-    private readonly Dictionary<int, ProcessIdentity> tracked = [];
+    private readonly Dictionary<int, ProcessSample> tracked = [];
     public static int LogicalProcessorCount => Math.Max(1, (int)GetActiveProcessorCount(ushort.MaxValue));
 
     public async Task<ProcessSnapshot> CaptureAsync(CancellationToken cancellationToken)
@@ -68,6 +68,7 @@ public sealed class WindowsProcessProbe : IProcessProbe
             var rows = new Dictionary<int, (int Parent, string Name)>();
             var handle = CreateToolhelp32Snapshot(2, 0);
             if (handle == new IntPtr(-1)) return new(DateTimeOffset.UtcNow, [], false, "Process enumeration failed.", LogicalProcessorCount: LogicalProcessorCount);
+            var enumeratedAt = DateTimeOffset.UtcNow;
             try
             {
                 var entry = new ProcessEntry { Size = (uint)Marshal.SizeOf<ProcessEntry>() };
@@ -83,7 +84,13 @@ public sealed class WindowsProcessProbe : IProcessProbe
             }
             finally { CloseHandle(handle); }
 
-            return SelectProcesses(rows, pid => ReadSample(pid, rows[pid].Parent), cancellationToken);
+            return SelectProcesses(rows, pid =>
+            {
+                var sample = ReadSample(pid, rows[pid].Parent);
+                if (sample != null && sample.Identity.StartedAt > enumeratedAt)
+                    throw new InvalidOperationException("목록을 읽는 사이 PID가 재사용되었습니다.");
+                return sample;
+            }, cancellationToken);
         }
     }
 
@@ -93,11 +100,13 @@ public sealed class WindowsProcessProbe : IProcessProbe
         var read = new Dictionary<int, ProcessSample?>();
         var selected = new Dictionary<int, ProcessSample>();
         string? error = null;
-        foreach (var old in tracked.Values.ToArray())
+        foreach (var previous in tracked.Values.ToArray())
         {
+            var old = previous.Identity;
             if (!rows.ContainsKey(old.Pid)) { tracked.Remove(old.Pid); continue; }
             var sample = Read(old.Pid);
-            if (sample != null && SameIdentity(old, sample.Identity)) selected[old.Pid] = sample;
+            if (sample != null && SameIdentity(old, sample.Identity))
+                selected[old.Pid] = sample with { SimulationRoot = previous.SimulationRoot };
             else if (sample != null) tracked.Remove(old.Pid);
         }
         foreach (var row in rows.Where(pair => IsSimulationGui(pair.Value.Name)))
@@ -115,10 +124,14 @@ public sealed class WindowsProcessProbe : IProcessProbe
                 var sample = Read(row.Key);
                 // A surviving process can retain the PID of an exited parent that Windows has since reused.
                 if (sample != null && sample.Identity.StartedAt >= parent.Identity.StartedAt)
-                { selected[row.Key] = sample; added = true; }
+                {
+                    // The parent may exit during the disk sample. Retain the verified ancestry, never just its PID.
+                    selected[row.Key] = sample with { SimulationRoot = parent.SimulationRoot ?? parent.Identity };
+                    added = true;
+                }
             }
         } while (added);
-        foreach (var sample in selected.Values) tracked[sample.Identity.Pid] = sample.Identity;
+        foreach (var sample in selected.Values) tracked[sample.Identity.Pid] = sample;
         return new(DateTimeOffset.UtcNow, selected.Values.OrderBy(sample => sample.Identity.Pid).ToArray(), error == null,
             error, LogicalProcessorCount: LogicalProcessorCount);
 
@@ -149,12 +162,9 @@ public sealed class WindowsProcessProbe : IProcessProbe
 
     internal static bool IsSimulationGui(string name) => IsPowerSi(name) || IsPowerDc(name);
 
-    internal static bool IsPowerDc(string name) =>
-        Path.GetFileNameWithoutExtension(name).Equals("powerdc", StringComparison.OrdinalIgnoreCase);
+    internal static bool IsPowerDc(string name) => ProcessIdentity.IsPowerDcImage(name);
 
-    internal static bool IsPowerSi(string name) =>
-        Path.GetFileNameWithoutExtension(name).Equals("powersi", StringComparison.OrdinalIgnoreCase) ||
-        Path.GetFileNameWithoutExtension(name).Equals("pwrsi", StringComparison.OrdinalIgnoreCase);
+    internal static bool IsPowerSi(string name) => ProcessIdentity.IsPowerSiImage(name);
 
     internal static bool IsWindowsErrorReporter(string path)
     {
@@ -187,17 +197,17 @@ public sealed class WindowsProcessProbe : IProcessProbe
                 !K32GetProcessMemoryInfo(handle, out var memory, (uint)Marshal.SizeOf<MemoryCounters>()))
                 throw new Win32Exception(Marshal.GetLastWin32Error());
             var identity = new ProcessIdentity(pid, new DateTimeOffset(DateTime.FromFileTimeUtc(created)), path);
-            if (!GetExitCodeProcess(handle, out uint exitCode)) throw new Win32Exception(Marshal.GetLastWin32Error());
-            if (exitCode != 259) return null;
+            if (HasExited(handle, pid)) return null;
             return new(identity, parent, TimeSpan.FromTicks(kernel + user).TotalSeconds, checked((long)memory.PrivateUsage),
                 checked(io.ReadBytes + io.WriteBytes + io.OtherBytes), OtherIoBytes: io.OtherBytes);
         }
-        catch (Win32Exception) when (GetExitCodeProcess(handle, out uint code) && code != 259) { return null; }
+        catch (Win32Exception) when (HasExited(handle, pid)) { return null; }
     }
 
-    internal static bool SameIdentity(ProcessIdentity first, ProcessIdentity second) =>
-        first.Pid == second.Pid && first.StartedAt == second.StartedAt &&
-        string.Equals(first.ImagePath, second.ImagePath, StringComparison.OrdinalIgnoreCase);
+    internal static bool SameIdentity(ProcessIdentity first, ProcessIdentity second) => first == second;
+
+    internal static ProcessIdentity LaunchedIdentity(int pid, SafeProcessHandle handle) =>
+        new(pid, ReadCreationTime(handle), ReadImagePath(handle));
 
     internal static bool IdentityMatches(ProcessIdentity identity)
         => IdentityState(identity).Alive;
@@ -228,7 +238,8 @@ public sealed class WindowsProcessProbe : IProcessProbe
             bool matches = string.Equals(identity.ImagePath, readImagePath(), StringComparison.OrdinalIgnoreCase);
             stage = "exit state";
             if (hasExited()) return (false, true, $"PID {identity.Pid}: process exited during identity read.");
-            return (matches, true, matches ? null : $"PID {identity.Pid}: process image changed.");
+            // The same creation time with a conflicting path does not prove that the process exited.
+            return matches ? (true, true, null) : (false, false, $"PID {identity.Pid}: 실행 파일 경로 불일치");
         }
         catch (Exception exception) when (exception is Win32Exception or IOException or InvalidOperationException or ArgumentException)
         {

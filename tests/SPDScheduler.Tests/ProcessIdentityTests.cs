@@ -46,12 +46,13 @@ internal static class ProcessIdentityTests
         Check.Equal(Path.GetFullPath(Environment.ProcessPath!), identity.ImagePath, "Limited-query image path must match the test apphost");
         var current = State(identity);
         Check.That(current.Alive && current.Readable, "This test process identity must be readable and alive");
-        foreach (var different in new[] { identity with { StartedAt = identity.StartedAt.AddTicks(-1) },
-            identity with { ImagePath = @"C:\SyntheticOnly\different.exe" } })
-        {
-            var state = State(different);
-            Check.That(!state.Alive && state.Readable, "Readable creation/image mismatches must prove the old identity is gone");
-        }
+        var reused = State(identity with { StartedAt = identity.StartedAt.AddTicks(-1) });
+        Check.That(!reused.Alive && reused.Readable, "A changed creation time proves PID reuse");
+        var conflict = State(identity with { ImagePath = @"C:\SyntheticOnly\different.exe" });
+        Check.That(!conflict.Alive && !conflict.Readable, "A conflicting path with the same PID and creation time cannot prove exit");
+        var launched = typeof(WindowsProcessProbe).GetMethod("LaunchedIdentity", BindingFlags.Static | BindingFlags.NonPublic)!;
+        Check.Equal(identity, (ProcessIdentity)launched.Invoke(null, [process.Id, process.SafeHandle])!,
+            "Launch and observation read the same native image and creation time");
     }
 
     private static void AbsentProcess()
@@ -143,6 +144,7 @@ internal static class ProcessIdentityTests
         Check.Equal(259, process.ExitCode, "Exercise the reserved STILL_ACTIVE value as an actual exit code");
         var state = State(identity);
         Check.That(!state.Alive && state.Readable, "A signaled process is exited regardless of its exit code");
+        Check.That(Read(process.Id, 0) == null, "The inventory must agree with the direct check on exit code 259");
     }
 
     [DllImport("kernel32.dll", SetLastError = true)]

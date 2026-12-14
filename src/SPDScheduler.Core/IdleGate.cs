@@ -229,12 +229,9 @@ public sealed class IdleGate
             : new(false, false, $"{parallel}판정 대상 관측 {elapsed:F0}/{required}초 · CPU {cpu / processorCount:F2}% (전체)");
     }
 
-    private static bool IsSimulationGui(ProcessIdentity identity) => IsPowerSi(identity) ||
-        Path.GetFileNameWithoutExtension(identity.ImagePath).Equals("powerdc", StringComparison.OrdinalIgnoreCase);
+    private static bool IsSimulationGui(ProcessIdentity identity) => identity.IsSimulationGui;
 
-    private static bool IsPowerSi(ProcessIdentity identity) =>
-        Path.GetFileNameWithoutExtension(identity.ImagePath).Equals("powersi", StringComparison.OrdinalIgnoreCase) ||
-        Path.GetFileNameWithoutExtension(identity.ImagePath).Equals("pwrsi", StringComparison.OrdinalIgnoreCase);
+    private static bool IsPowerSi(ProcessIdentity identity) => ProcessIdentity.IsPowerSiImage(identity.ImagePath);
 
     private static ulong ReadWriteBytes(ProcessSample sample) => sample.IoBytes - sample.OtherIoBytes;
 

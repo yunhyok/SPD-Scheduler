@@ -14,6 +14,7 @@ internal static class AppLayoutTests
         yield return ("Context menu and toolbar track selection state and reorder queued jobs", () => OnSta(CheckSelectionAndReorderMenu));
         yield return ("Visible empty grid handles adding first files without null-tag selection errors", () => OnSta(CheckVisibleEmptyGridAdd));
         yield return ("Settings dialog keeps controls visible at simulated layout scales", () => OnSta(CheckSettingsDialogLayout));
+        yield return ("A SAVED marker refreshes the row from saving to waiting for exit", () => OnSta(CheckSaveProgress));
     }
 
     private static Task MainWindowLayoutAsync() => OnSta(CheckMainWindowLayout);
@@ -29,6 +30,23 @@ internal static class AppLayoutTests
         ui.SetApartmentState(ApartmentState.STA);
         ui.Start();
         return result.Task;
+    }
+
+    private static void CheckSaveProgress()
+    {
+        using var rig = new TestRig();
+        rig.InitializeAsync().GetAwaiter().GetResult();
+        var job = rig.Add("saved.spd");
+        job.Status = JobStatus.Saving;
+        job.Run = new RunRecord();
+        using var form = new MainForm(rig.Engine, false, action => { action(); return Task.CompletedTask; },
+            () => Task.CompletedTask, rig.DirectoryPath);
+        var grid = Descendants(form).OfType<DataGridView>().Single();
+        form.RefreshQueue();
+        Check.Equal("저장 중", (string)grid.Rows[0].Cells[1].Value!, "Intent alone must not claim save success");
+        job.Run.SaveConfirmedAt = rig.Clock.Now;
+        form.RefreshQueue();
+        Check.Equal("종료 대기", (string)grid.Rows[0].Cells[1].Value!, "The row must update without a JobStatus change");
     }
 
     private static void CheckThreadMenu()

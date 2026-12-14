@@ -18,6 +18,9 @@ internal static class PreprocessingEvidenceTests
         yield return ("Unreadable and empty GUI cannot authorize later Done", UnreadableGui);
         yield return ("Persisted preprocessing start and readable transition survive runner restart", RestartPersistence);
         yield return ("Unknown workflow AFS completion text cannot authorize completion", OtherWorkflowCompletion);
+        yield return ("PowerSI Accurate DC waits past AFS and fitting even when the GUI reads Done", AccurateDcProgress);
+        yield return ("PowerSI native completion survives a hidden GUI and is rechecked before save", NativeTerminal);
+        yield return ("PowerSI native completion rejects stale, partial and blocked records", InvalidTerminal);
         yield return ("Simulation running establishes start regardless of letter case", CaseInsensitiveRunning);
         yield return ("Case changes in an old Done pane cannot manufacture a fresh transition", CaseVariantDone);
         yield return ("Blocked GUI overrides Done after preprocessing start", BlockedUi);
@@ -227,6 +230,70 @@ internal static class PreprocessingEvidenceTests
             Check.Equal(preprocessing ? RunStage.Running : RunStage.Starting,
                 (await Inspect(Runner(() => "AFS Finished"), job)).Stage,
                 "Unknown workflow completion text cannot substitute for a supported completion rule or exact GUI Done");
+            NoSave(job);
+        }
+    }
+
+    private static async Task AccurateDcProgress()
+    {
+        using var rig = new TestRig();
+        var job = Job(rig);
+        Markers(job, "OPENED", "BEGIN_REQUESTED", "BEGIN_RETURNED");
+        string status = "Simulation running";
+        var runner = Runner(() => status);
+        await Inspect(runner, job);
+        status = "Simulation Done.";
+        string output = Record(job, "Arranging Layout ...");
+        foreach (var message in new[] { "AFS Finished", "Total Sampling Points = 25", "AC-DC Fitting in progress...",
+            "AC-DC Fitting in progress: 100% complete", "AC-DC Fitting complete" })
+        {
+            output += Record(job, message, 1);
+            Output(job, output);
+            Check.Equal(RunStage.Running, (await Inspect(runner, job)).Stage, "Intermediate stage: " + message);
+            NoSave(job);
+        }
+        Output(job, "");
+        runner = Runner(() => status);
+        Check.Equal(RunStage.Running, (await Inspect(runner, job)).Stage, "A restart with a locked or missing log must preserve the hold");
+        Output(job, output + Record(job, "PowerSI simulation completed", 615) + "                  ===================================\r\n");
+        Check.Equal(RunStage.ReadyToSave, (await Inspect(runner, job)).Stage, "Only the final record releases the hold");
+    }
+
+    private static async Task NativeTerminal()
+    {
+        using var rig = new TestRig();
+        var job = Job(rig);
+        Markers(job, "OPENED", "BEGIN_REQUESTED", "BEGIN_RETURNED");
+        var runner = Runner(() => null);
+        string output = Record(job, "Processing Layout ...") + Record(job, "PowerSI simulation completed", 30);
+        Output(job, output);
+        Check.Equal(RunStage.ReadyToSave, (await Inspect(runner, job)).Stage, "A fresh native terminal record works without a foreground window");
+        Output(job, output + Record(job, "Processing Layout ...", 40));
+        try { await runner.RequestSaveAndExitAsync(job, default); }
+        catch (CompletionChangedException) { }
+        NoSave(job);
+        Check.Equal(RunStage.Running, (await Inspect(runner, job)).Stage, "A new start invalidates an old terminal record");
+        Output(job, output + Record(job, "Processing Layout ...", 40) + Record(job, "PowerSI simulation completed", 60));
+        Check.Equal(RunStage.ReadyToSave, (await Inspect(runner, job)).Stage, "A later complete terminal record is fresh");
+        await runner.RequestSaveAndExitAsync(job, default);
+        Check.Equal($"SAVE_EXIT {job.Run!.Id:N}", File.ReadAllText(Path.Combine(job.Run.DirectoryPath, "control.txt")), "Save only the same run");
+    }
+
+    private static async Task InvalidTerminal()
+    {
+        foreach (string kind in new[] { "partial", "stale", "no-start", "no-return", "error", "license", "other-tool", "suffix", "after" })
+        {
+            using var rig = new TestRig();
+            var job = Job(rig);
+            if (kind == "other-tool") job.Tool = SimulationTool.PowerDC;
+            if (kind == "no-return") Markers(job, "OPENED", "BEGIN_REQUESTED");
+            else Markers(job, "OPENED", "BEGIN_REQUESTED", "BEGIN_RETURNED");
+            string start = kind == "no-start" ? "" : Record(job, "Processing Layout ...");
+            string end = Record(job, "PowerSI simulation completed", kind == "stale" ? -1 : 1);
+            string? status = kind == "license" ? "Waiting for license" : kind == "error" ? "Solver failed" : null;
+            Output(job, start + (kind switch { "partial" => end.TrimEnd(), "after" => end + "Error: aborted\n",
+                "suffix" => end.TrimEnd() + " yesterday\n", _ => end }));
+            Check.That((await Inspect(Runner(() => status), job)).Stage != RunStage.ReadyToSave, "Reject uncertain PowerSI completion: " + kind);
             NoSave(job);
         }
     }

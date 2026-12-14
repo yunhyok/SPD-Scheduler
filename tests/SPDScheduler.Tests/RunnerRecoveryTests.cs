@@ -8,7 +8,13 @@ internal static class RunnerRecoveryTests
     public static IEnumerable<(string Name, Func<Task> Test)> All()
     {
         yield return ("Saved marker plus readable exited identities confirms success", SavedAndGone);
-        yield return ("Exit failure overrides a saved marker and holds completion", ExitFailed);
+        yield return ("Exit without a verified empty Tcl error holds completion", ExitFailed);
+        yield return ("Legacy blank exit waits for the right GUI and solver across restart and disk recovery", LegacyExitRecovery);
+        yield return ("PowerSI 25.1 blank exit remains armed without repeating save", PendingExit);
+        yield return ("Script PID mismatch blocks save, exit and cleanup", ScriptOwnership);
+        yield return ("The Tcl and Windows PIDs must stay verified through the last status read", LateOwnershipChange);
+        yield return ("Stale GUI and live solver cannot save after the root disappears", MissingRoot);
+        yield return ("A changed completion signal does not permanently pause the queue", ChangedAtSave);
         yield return ("Saved marker cannot bypass incomplete process inventory", SavedWithIncompleteInventory);
         yield return ("Saved marker cannot bypass a known live descendant", SavedWithDescendant);
         yield return ("Another run's saved marker is never success", ForeignSavedMarker);
@@ -246,6 +252,183 @@ internal static class RunnerRecoveryTests
             $"{job.Run.Id:N} SAVED\n{job.Run.Id:N} EXIT_FAILED\n");
         var result = await Inspect(job);
         Check.Equal(RunStage.Unknown, result.Stage, "An exit error must require reconciliation even after save confirmation");
+        var error = Path.Combine(job.Run.DirectoryPath, "error.txt");
+        foreach (var message in new[] { "", "cannot close\n", "\n\n", " \n" })
+        {
+            File.WriteAllText(error, message);
+            Check.Equal(RunStage.Unknown, (await Inspect(job)).Stage, "Only a single LF is a verified legacy empty message");
+        }
+        File.WriteAllText(error, "\n");
+        using (File.Open(error, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+            Check.Equal(RunStage.Unknown, (await Inspect(job)).Stage, "An inaccessible error is not an empty Tcl message");
+        job.Tool = SimulationTool.PowerDC;
+        Check.Equal(RunStage.Unknown, (await Inspect(job)).Stage, "Do not override PowerDC error handling");
+        job.Tool = SimulationTool.PowerSI;
+        File.AppendAllText(Path.Combine(job.Run.DirectoryPath, "events.log"), $"{job.Run.Id:N} SAVE_FAILED\n");
+        Check.Equal(RunStage.SaveFailed, (await Inspect(job)).Stage, "Conflicting save evidence cannot authorize completion");
+        Marker(job, "EXIT_FAILED");
+        Check.Equal(RunStage.Unknown, (await Inspect(job)).Stage, "Empty exit without SAVED is never success");
+    }
+
+    private static async Task<SchedulerEngine> Reattach(TestRig rig, JobItem job, PowerSiRunner runner)
+    {
+        job.Run!.DirectoryPath = Path.Combine(rig.Store.DataDirectory, "runs", job.Run.Id.ToString("N"));
+        Directory.CreateDirectory(job.Run.DirectoryPath);
+        rig.Store.Save(new QueueDocument { Jobs = [job, new JobItem { FilePath = rig.CreateFile("next-job.spd"), Order = 1 }],
+            Settings = new AppSettings { PowerSiPath = rig.CreateFile("PowerSI.exe") } });
+        var engine = new SchedulerEngine(rig.Store, runner, rig.Probe, rig.Clock);
+        await engine.InitializeAsync();
+        return engine;
+    }
+
+    private static async Task LegacyExitRecovery()
+    {
+        using var rig = new TestRig();
+        var job = Job(rig);
+        job.Status = JobStatus.NeedsAttention;
+        var run = job.Run!;
+        var root = run.Process!;
+        var other = root with { Pid = 32001 };
+        var child = root with { Pid = 32002, ImagePath = @"C:\SyntheticOnly\solver.exe" };
+        bool alive = true, solver = true;
+        var runner = Runner(id => (id == root ? alive : solver, true, null), (_, _) => throw new Exception("No repeat UI read"));
+        var engine = await Reattach(rig, job, runner);
+        string file = Path.Combine(run.DirectoryPath, "events.log");
+        File.WriteAllText(file, $"{run.Id:N} SAVED\n{run.Id:N} EXIT_FAILED\n");
+        File.WriteAllBytes(Path.Combine(run.DirectoryPath, "error.txt"), [10]);
+        rig.Probe.Processes.Add(new(root, 1, 0, 0, 0, Signal: ProcessSignal.Completed));
+        rig.Probe.Processes.Add(new(other, 1, 0, 0, 0, Signal: ProcessSignal.Running));
+        await engine.TickAsync();
+        Check.Equal(JobStatus.Saving, engine.Jobs[0].Status, "A still-live GUI cannot finish even with a saved marker");
+        Check.That(engine.MonitoringDetails.Contains("다른 창 PID 32001") && engine.MonitoringDetails.Contains("저장 확인"),
+            "The operator must see which GUI is excluded");
+        alive = false;
+        await engine.TickAsync();
+        Check.Equal(JobStatus.Saving, engine.Jobs[0].Status, "Wait for a stale sample to disappear too");
+        rig.Probe.Processes[0] = new(root with { StartedAt = root.StartedAt.AddMinutes(1) }, 1, 0, 0, 0);
+        rig.Probe.Processes.Add(new(child, root.Pid, 0, 0, 0, SimulationRoot: root));
+        await engine.TickAsync();
+        Check.Equal(child, engine.Jobs[0].Run!.Children.Single(), "Child survives the root exiting between captures");
+        rig.Probe.Processes.RemoveAt(2);
+        engine = new SchedulerEngine(rig.Store, runner, rig.Probe, rig.Clock);
+        await engine.InitializeAsync();
+        await engine.TickAsync();
+        Check.Equal(JobStatus.Saving, engine.Jobs[0].Status, "A known orphan is checked even after restart");
+        solver = false;
+        rig.Probe.DiskActivePercent = 90;
+        await engine.TickAsync();
+        rig.Probe.DiskActivePercent = 0;
+        await engine.TickAsync();
+        Check.Equal(JobStatus.Saving, engine.Jobs[0].Status, "Do not skip disk recovery");
+        rig.Clock.Advance(TimeSpan.FromMinutes(1));
+        await engine.TickAsync();
+        Check.Equal(JobStatus.Completed, engine.Jobs[0].Status, "A reused PID and unrelated PowerSI cannot hold the old run");
+        Check.That(!engine.IsArmed && engine.Jobs[1].Status == JobStatus.Queued &&
+            !File.Exists(Path.Combine(run.DirectoryPath, "control.txt")), "Do not re-arm or issue another command during recovery");
+    }
+
+    private static async Task PendingExit()
+    {
+        using var rig = new TestRig();
+        var job = Job(rig);
+        var run = job.Run!;
+        run.RequiresScriptPid = true;
+        bool alive = true;
+        var runner = Runner(_ => (alive, true, null), (_, _) => throw new Exception("Already saved"));
+        var engine = await Reattach(rig, job, runner);
+        engine.Start();
+        File.WriteAllText(Path.Combine(run.DirectoryPath, "events.log"),
+            $"{run.Id:N} SCRIPT_PID {run.Process!.Pid}\n{run.Id:N} SAVED\n{run.Id:N} EXIT_PENDING\n");
+        await engine.TickAsync();
+        Check.That(engine.Jobs[0].Run!.SaveConfirmedAt.HasValue && engine.IsArmed, "Expose saved state without disarming");
+        rig.Clock.Advance(TimeSpan.FromMinutes(2));
+        await engine.TickAsync();
+        Check.That(engine.IsArmed && engine.Jobs[0].Status == JobStatus.NeedsAttention && engine.Jobs[1].Status == JobStatus.Queued,
+            "A delayed GUI should be actionable without advancing");
+        alive = false;
+        await engine.TickAsync();
+        Check.That(engine.IsArmed && engine.Jobs[0].Status == JobStatus.Completed, "Late exit resumes an armed queue");
+        Check.That(!File.Exists(Path.Combine(run.DirectoryPath, "control.txt")), "Never repeat the save");
+    }
+
+    private static async Task ScriptOwnership()
+    {
+        using var rig = new TestRig();
+        var job = Job(rig);
+        var run = job.Run!;
+        run.RequiresScriptPid = true;
+        var runner = Runner(_ => (true, true, null), (_, _) => throw new Exception("Unverified GUI"));
+        foreach (string pid in new[] { "", $"{run.Id:N} SCRIPT_PID 101\n", $"{Guid.NewGuid():N} SCRIPT_PID {run.Process!.Pid}\n" })
+        {
+            File.WriteAllText(Path.Combine(run.DirectoryPath, "events.log"), pid + $"{run.Id:N} START_REJECTED\n");
+            var snapshot = new ProcessSnapshot(rig.Clock.Now, []);
+            Check.Equal(RunStage.Unknown, (await runner.InspectAsync(job, new(), snapshot, default)).Stage, "Wrong script cannot drive the run");
+            Check.Equal(CleanupState.Unsafe, (await runner.CloseFailedRunAsync(job, snapshot, default)).State, "Do not close a mismatched interpreter");
+            Check.That(!File.Exists(Path.Combine(run.DirectoryPath, "control.txt")), "No control command for an unverified PID");
+        }
+    }
+
+    private static async Task LateOwnershipChange()
+    {
+        foreach (bool changeScript in new[] { false, true })
+        {
+            using var rig = new TestRig();
+            var job = Job(rig);
+            var run = job.Run!;
+            run.RequiresScriptPid = true;
+            var events = Path.Combine(run.DirectoryPath, "events.log");
+            File.WriteAllText(events, $"{run.Id:N} SCRIPT_PID {run.Process!.Pid}\n{run.Id:N} OPENED\n{run.Id:N} BEGIN_REQUESTED\n");
+            bool live = true;
+            int reads = 0;
+            var runner = Runner(_ => (live, true, null), (_, _) =>
+            {
+                if (++reads == 3)
+                {
+                    if (changeScript) File.AppendAllText(events, $"{run.Id:N} SCRIPT_PID 321\n");
+                    else live = false;
+                }
+                return Task.FromResult<string?>(reads == 1 ? "Simulation running" : "Simulation Done.");
+            });
+            var snapshot = new ProcessSnapshot(rig.Clock.Now, []);
+            await runner.InspectAsync(job, new(), snapshot, default);
+            Check.Equal(RunStage.ReadyToSave, (await runner.InspectAsync(job, new(), snapshot, default)).Stage, "Initial PID matches");
+            try { await runner.RequestSaveAndExitAsync(job, default); }
+            catch (CompletionChangedException) { }
+            Check.That(reads == 3 && !File.Exists(Path.Combine(run.DirectoryPath, "control.txt")), "Never send a token after an ownership change");
+        }
+    }
+
+    private static async Task MissingRoot()
+    {
+        using var rig = new TestRig();
+        var job = Job(rig);
+        var run = job.Run!;
+        var child = run.Process! with { Pid = 1200, ImagePath = @"C:\SyntheticOnly\solver.exe" };
+        run.Children.Add(child);
+        var runner = Runner(id => (id == child, true, null), (_, _) => throw new Exception("No verified root"));
+        File.WriteAllText(Path.Combine(run.DirectoryPath, "events.log"), $"{run.Id:N} OPENED\n{run.Id:N} BEGIN_REQUESTED\n");
+        var snapshot = new ProcessSnapshot(rig.Clock.Now, [new(run.Process!, 1, 0, 0, 0, Signal: ProcessSignal.Completed)]);
+        Check.Equal(RunStage.Unknown, (await runner.InspectAsync(job, new(), snapshot, default)).Stage, "A live child cannot authorize a stale root");
+        File.WriteAllText(Path.Combine(run.DirectoryPath, "control.txt"), $"SAVE_EXIT {run.Id:N}");
+        Check.Equal(RunStage.Unknown, (await runner.InspectAsync(job, new(), snapshot, default)).Stage, "An exit without SAVED cannot wait forever for a dead GUI");
+    }
+
+    private static async Task ChangedAtSave()
+    {
+        using var rig = new TestRig();
+        var job = Job(rig);
+        var run = job.Run!;
+        var statuses = new Queue<string>(["Simulation running", "Simulation Done.", "Busy", "Simulation Done.", "Simulation Done."]);
+        var runner = Runner(_ => (true, true, null), (_, _) => Task.FromResult<string?>(statuses.Dequeue()));
+        var engine = await Reattach(rig, job, runner);
+        engine.Start();
+        File.WriteAllText(Path.Combine(run.DirectoryPath, "events.log"), $"{run.Id:N} OPENED\n{run.Id:N} BEGIN_REQUESTED\n");
+        await engine.TickAsync();
+        await engine.TickAsync();
+        Check.That(engine.IsArmed && engine.Jobs[0].Status == JobStatus.Running && !engine.Jobs[0].Run!.SaveRequested &&
+            !File.Exists(Path.Combine(run.DirectoryPath, "control.txt")), "Recheck after a busy signal without delivering the command");
+        await engine.TickAsync();
+        Check.Equal($"SAVE_EXIT {run.Id:N}", File.ReadAllText(Path.Combine(run.DirectoryPath, "control.txt")), "A fresh transition releases the same job");
     }
 
     private static async Task SavedWithDescendant()

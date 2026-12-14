@@ -24,6 +24,11 @@ public sealed class JobItem
 
 public sealed record ProcessIdentity(int Pid, DateTimeOffset StartedAt, string ImagePath)
 {
+    public static bool IsPowerSiImage(string path) => Path.GetFileNameWithoutExtension(path).Equals("powersi", StringComparison.OrdinalIgnoreCase) ||
+        Path.GetFileNameWithoutExtension(path).Equals("pwrsi", StringComparison.OrdinalIgnoreCase);
+    public static bool IsPowerDcImage(string path) => Path.GetFileNameWithoutExtension(path).Equals("powerdc", StringComparison.OrdinalIgnoreCase);
+    public bool IsSimulationGui => IsPowerSiImage(ImagePath) || IsPowerDcImage(ImagePath);
+
     public bool Equals(ProcessIdentity? other) => other is not null && Pid == other.Pid &&
         StartedAt == other.StartedAt && StringComparer.OrdinalIgnoreCase.Equals(ImagePath, other.ImagePath);
     public override int GetHashCode() => HashCode.Combine(Pid, StartedAt,
@@ -39,6 +44,8 @@ public sealed class RunRecord
     public List<ProcessIdentity> Children { get; set; } = [];
     public bool StartedObserved { get; set; }
     public bool SaveRequested { get; set; }
+    public bool RequiresScriptPid { get; set; }
+    public DateTimeOffset? SaveConfirmedAt { get; set; }
     public DateTimeOffset? CleanupRequestedAt { get; set; }
     public string? FailureReason { get; set; }
     public string? Workflow { get; set; }
@@ -82,7 +89,7 @@ public enum ProcessSignal { None, Running, Suspended, LicenseWaiting, Completed,
 public sealed record ProcessSample(
     ProcessIdentity Identity, int ParentPid, double CpuSeconds, long PrivateBytes,
     ulong IoBytes, bool Accessible = true, ProcessSignal Signal = ProcessSignal.None,
-    string? Evidence = null, ulong OtherIoBytes = 0);
+    string? Evidence = null, ulong OtherIoBytes = 0, ProcessIdentity? SimulationRoot = null);
 
 public sealed record ProcessSnapshot(DateTimeOffset CapturedAt,
     IReadOnlyList<ProcessSample> Processes, bool Complete = true, string? Error = null,
@@ -94,7 +101,9 @@ public sealed record GateDecision(bool CanStart, bool InferredIdle, string Reaso
 public enum RunStage { Starting, Running, ReadyToSave, Saving, Succeeded, StartFailed, RuntimeFailed, SaveFailed, Unknown, ObservationPending, CompletionUnconfirmed }
 
 public sealed record RunObservation(RunStage Stage, string Detail, bool ProcessAlive,
-    bool HasActivity = false);
+    bool HasActivity = false, bool SaveConfirmed = false);
+
+public sealed class CompletionChangedException(string message) : InvalidOperationException(message);
 
 public enum CleanupState { Closed, Pending, Unsafe }
 public sealed record CleanupResult(CleanupState State, string Detail);

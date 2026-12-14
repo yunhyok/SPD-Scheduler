@@ -50,7 +50,7 @@ internal static class WindowsDiskProbe
             !double.IsFinite(item.IdlePercent) || item.IdlePercent < 0 || item.IdlePercent > 100))
             return (double.NaN, "물리 디스크 카운터 누락 또는 유효하지 않은 측정값");
         return (disks.Max(item => 100 - item.IdlePercent),
-            string.Join(" · ", disks.Select(item => $"디스크 {item.Name}: {100 - item.IdlePercent:F1}%")));
+            string.Join(" · ", disks.Select(item => $"디스크 {item.Name.TrimEnd(':')}: {100 - item.IdlePercent:F1}%")));
     }
 
     private static void Verify(uint status)

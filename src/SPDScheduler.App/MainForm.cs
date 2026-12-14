@@ -344,7 +344,7 @@ internal sealed class MainForm : Form
         toolTip.SetToolTip(status, statusText);
         clearCompletedButton.Enabled = completedCount > 0;
 
-        string signature = string.Join("\n", engine.Jobs.Select(j => $"{j.Id}|{j.Order}|{j.FilePath}|{j.Tool}|{j.ThreadCount}|{j.Status}|{j.CompletedManually}|{j.ScheduledAt:O}|{j.Run?.Id}|{j.LastError}"));
+        string signature = string.Join("\n", engine.Jobs.Select(j => $"{j.Id}|{j.Order}|{j.FilePath}|{j.Tool}|{j.ThreadCount}|{j.Status}|{j.CompletedManually}|{j.ScheduledAt:O}|{j.Run?.Id}|{j.Run?.SaveConfirmedAt:O}|{j.LastError}"));
         if (signature == queueSignature)
         {
             UpdateSelectionActionStates();
@@ -607,6 +607,7 @@ internal sealed class MainForm : Form
             $"PID: {run?.Process?.Pid.ToString() ?? "없음"}",
             $"실행 생성 시각: {run?.CreatedAt.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss zzz") ?? "없음"}",
             $"프로세스 시작 시각: {run?.Process?.StartedAt.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss zzz") ?? "없음"}",
+            $"저장 확인 시각: {run?.SaveConfirmedAt?.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss zzz") ?? "없음"}",
             $"작업 종료 시각: {job.FinishedAt?.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss zzz") ?? "없음"}",
             $"로그 폴더: {logDir}");
         ShowTextDialog("작업 상세 · " + job.FileName, () => text, "작업 상세 (Ctrl+A, Ctrl+C로 복사)", openFolderPath: logDir);
@@ -798,7 +799,8 @@ internal sealed class MainForm : Form
         "단축키: Ctrl+O 파일 추가 · Ctrl+C 경로 복사 · Ctrl+A 전체 선택 · Enter 작업 상세 · F2 예약 · F5 지금 확인 · Alt+↑/↓ 순서 이동 · Delete 제거 · Esc 트레이로 숨기기",
         "PowerSI/PowerDC 연동 안내", MessageBoxButtons.OK, MessageBoxIcon.Information);
 
-    private static string StatusName(JobItem job) => job.Status == JobStatus.Completed && job.CompletedManually ? "완료 (수동)" : StatusName(job.Status);
+    private static string StatusName(JobItem job) => job.Status == JobStatus.Completed && job.CompletedManually ? "완료 (수동)" :
+        job.Status == JobStatus.Saving && job.Run?.SaveConfirmedAt != null ? "종료 대기" : StatusName(job.Status);
 
     private static string StatusName(JobStatus value) => value switch
     {

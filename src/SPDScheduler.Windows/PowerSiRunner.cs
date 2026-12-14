@@ -28,15 +28,16 @@ public sealed class PowerSiRunner : IPowerSiRunner
     {
         internal bool SawNonCompletedUi, Started, Completed;
         internal bool CompletedViaUi;
+        internal bool WaitingForPowerSiEnd, CompletedViaPowerSiLog;
         internal DateTimeOffset? CompletionAt;
-        internal readonly Dictionary<int, (double Cpu, ulong Io)> Counters = [];
+        internal readonly Dictionary<ProcessIdentity, (double Cpu, ulong Io)> Counters = [];
         internal CompletionRule? Rule;
         internal bool RuleChecked;
         internal bool RuleStarted;
         internal string? ObservedLog;
         internal string? CompletedPowerDcLog;
     }
-    private sealed record Freshness(Guid RunId, bool SawNonCompletedUi, bool Started, bool RuleStarted);
+    private sealed record Freshness(Guid RunId, bool SawNonCompletedUi, bool Started, bool RuleStarted, bool WaitingForPowerSiEnd = false);
     public sealed record LogEvidence(bool Started, bool Completed, bool NewerStart, bool Blocked, bool Reliable);
 
     public void ValidateConfiguration(AppSettings settings, SimulationTool tool = SimulationTool.PowerSI)
@@ -76,7 +77,14 @@ public sealed class PowerSiRunner : IPowerSiRunner
         try { if (!process.Start()) throw new IOException($"{job.Tool} did not start."); }
         catch { process.Dispose(); throw; }
         ProcessIdentity identity;
-        try { identity = new(process.Id, new DateTimeOffset(process.StartTime.ToUniversalTime()), executable); }
+        try
+        {
+            identity = WindowsProcessProbe.LaunchedIdentity(process.Id, process.SafeHandle);
+            if (!(job.Tool == SimulationTool.PowerDC ? WindowsProcessProbe.IsPowerDc(identity.ImagePath) :
+                WindowsProcessProbe.IsPowerSi(identity.ImagePath)))
+                throw new InvalidOperationException("시작한 프로그램의 실제 실행 파일을 확인할 수 없습니다.");
+            run.RequiresScriptPid = true;
+        }
         catch
         {
             run.FailureReason = $"{job.Tool} was launched but its identity could not be established; manual inspection required.";
@@ -103,20 +111,24 @@ public sealed class PowerSiRunner : IPowerSiRunner
         if (!identities[0].State.Readable) return PendingIdentity();
         foreach (var sample in owned)
         {
-            if (state.Counters.TryGetValue(sample.Identity.Pid, out var before))
+            if (state.Counters.TryGetValue(sample.Identity, out var before))
                 activity |= sample.CpuSeconds > before.Cpu || sample.IoBytes > before.Io;
-            state.Counters[sample.Identity.Pid] = (sample.CpuSeconds, sample.IoBytes);
+            state.Counters[sample.Identity] = (sample.CpuSeconds, sample.IoBytes);
         }
         var markers = ReadMarkers(run);
-        if (markers.Contains("EXIT_FAILED")) return new(RunStage.Unknown, "Saving succeeded, but the simulation application rejected exit; inspect this run's error.txt and GUI.", alive, activity);
+        if (markers.Count > 0 && ScriptPidError(run, markers) is { } ownershipError)
+            return new(RunStage.Unknown, ownershipError, true, activity);
+        if (markers.Contains("SAVE_FAILED")) return new(RunStage.SaveFailed, $"{job.Tool} 저장 오류 · 실행 폴더의 error.txt를 확인하세요.", alive, activity);
+        if (markers.Contains("SAVED") && (markers.Contains("START_REJECTED") || markers.Contains("BEGIN_FAILED")))
+            return new(RunStage.Unknown, "시작 실패와 저장 완료 기록이 함께 있습니다. 실행 로그를 확인하세요.", alive, activity);
         if (markers.Contains("SAVED"))
         {
+            evidence.TryRemove(run.Id, out _);
             if (!identitiesReadable) return PendingIdentity();
-            if (!snapshot.Complete) return new(RunStage.Saving, "Save is confirmed; process exit cannot yet be confirmed.", true, activity);
-            return new(alive ? RunStage.Saving : RunStage.Succeeded,
-                alive ? "Save is confirmed; waiting for this run and its solver processes to exit." : "Save confirmed and owned processes exited.", alive, activity);
+            return InspectSaved(job, run, snapshot, markers, alive, identities[0].State.Alive, activity);
         }
-        if (markers.Contains("SAVE_FAILED")) return new(RunStage.SaveFailed, "The simulation application rejected saving. The process is preserved.", alive, activity);
+        if (markers.Contains("EXIT_FAILED") || markers.Contains("EXIT_PENDING"))
+            return new(RunStage.Unknown, "저장 완료 기록 없이 종료 요청이 기록됐습니다. 저장 결과를 확인하세요.", alive, activity);
         if (markers.Contains("START_REJECTED"))
         {
             string reason = ReadTail(Path.Combine(run.DirectoryPath, "error.txt")).Trim();
@@ -124,9 +136,10 @@ public sealed class PowerSiRunner : IPowerSiRunner
                 reason.Length == 0 ? "Tcl 시작 명령 실패 · 실행 폴더의 error.txt를 확인하세요." : reason[..Math.Min(reason.Length, 512)], alive, activity);
         }
         if (markers.Contains("BEGIN_FAILED")) return new(RunStage.RuntimeFailed, "begin simulation failed; solver activity is uncertain and the process is preserved.", alive, activity);
+        if (!identities[0].State.Alive)
+            return new(RunStage.Unknown, $"{job.Tool} PID {run.Process.Pid} 종료 · 이번 실행의 저장 완료 기록이 없습니다. 결과를 확인하세요.", alive, activity);
         if (TokenMatches(run, "SAVE_EXIT", "control.txt")) return identitiesReadable
-            ? new(RunStage.Saving, "Save/exit was requested; waiting for SAVED and process exit.", alive, activity) : PendingIdentity();
-        if (!alive) return new(RunStage.Unknown, "Process exited without a current-run save confirmation.", false, activity);
+            ? new(RunStage.Saving, "해석 완료 · 저장 요청 전달 · 저장 결과 확인 중", alive, activity) : PendingIdentity();
         if (!markers.Contains("OPENED")) return identitiesReadable
             ? new(RunStage.Starting, "Waiting for the new GUI to execute its Tcl script.", true, activity) : PendingIdentity();
 
@@ -135,9 +148,14 @@ public sealed class PowerSiRunner : IPowerSiRunner
         string dcLog = job.Tool == SimulationTool.PowerDC && beginRequested ? ReadPowerDcLog(job) : "";
         if (beginRequested && (HasPreprocessingProgress(output, run.CreatedAt, job.Tool) ||
             HasPreprocessingProgress(dcLog, run.CreatedAt, job.Tool))) state.Started = true;
+        var si = job.Tool == SimulationTool.PowerSI && beginRequested
+            ? PowerSiProgress(output, run.CreatedAt, state.WaitingForPowerSiEnd) : default;
+        state.WaitingForPowerSiEnd = si.Pending;
         var status = await readStatus(run.Process, cancellationToken).ConfigureAwait(false);
         bool uiCompleted = false;
         var uiSignal = WindowsProcessProbe.ClassifyStatus(status);
+        if (uiSignal == ProcessSignal.None)
+            uiSignal = owned.FirstOrDefault(sample => sample.Identity == run.Process)?.Signal ?? ProcessSignal.None;
         if (status != null)
         {
             var lines = status.Split('\n', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries);
@@ -149,13 +167,13 @@ public sealed class PowerSiRunner : IPowerSiRunner
             if (beginRequested && state.Started && !containsDone && !string.IsNullOrWhiteSpace(status)) state.SawNonCompletedUi = true;
             if (done && state.SawNonCompletedUi && beginRequested)
                 uiCompleted = true;
-            if (uiSignal is ProcessSignal.Running or ProcessSignal.Suspended or ProcessSignal.LicenseWaiting or ProcessSignal.Error)
-            {
-                run.StartedObserved |= state.Started;
-                await PersistEvidenceAsync(run, state, cancellationToken).ConfigureAwait(false);
-                if (!identitiesReadable) return PendingIdentity();
-                return new(RunStage.Running, "The simulation application reports an active or blocked simulation; no save or next job will start.", true, activity);
-            }
+        }
+        if (uiSignal is ProcessSignal.Running or ProcessSignal.Suspended or ProcessSignal.LicenseWaiting or ProcessSignal.Error)
+        {
+            run.StartedObserved |= state.Started;
+            await PersistEvidenceAsync(run, state, cancellationToken).ConfigureAwait(false);
+            if (!identitiesReadable) return PendingIdentity();
+            return new(RunStage.Running, $"{job.Tool} PID {run.Process.Pid} · 상태 표시줄 {uiSignal} · 저장 및 다음 작업 대기", true, activity);
         }
 
         if (!state.RuleChecked)
@@ -170,14 +188,15 @@ public sealed class PowerSiRunner : IPowerSiRunner
             log = EvaluateLogEvidence(output, state.Rule, state.RuleStarted);
             if (log.Reliable && log.Started) { state.RuleStarted = true; state.Started = true; }
         }
-        state.CompletedViaUi = uiCompleted && log.Reliable && !log.NewerStart && !log.Blocked;
-        if (markers.Contains("BEGIN_RETURNED") && log.Reliable && !log.NewerStart && !log.Blocked &&
-            PowerDcIrDropCompleted(dcLog, run.CreatedAt))
+        bool unblocked = log.Reliable && !log.NewerStart && !log.Blocked && !si.Pending;
+        state.CompletedViaPowerSiLog = si.Completed && state.Started && markers.Contains("BEGIN_RETURNED") && unblocked;
+        state.CompletedViaUi = uiCompleted && unblocked && !state.CompletedViaPowerSiLog;
+        if (markers.Contains("BEGIN_RETURNED") && unblocked && PowerDcIrDropCompleted(dcLog, run.CreatedAt))
         {
             state.Started = true;
             state.CompletedPowerDcLog = dcLog;
         }
-        state.Completed = state.CompletedViaUi || log.Completed || state.CompletedPowerDcLog != null;
+        state.Completed = state.CompletedViaUi || state.CompletedViaPowerSiLog || (log.Completed && unblocked) || state.CompletedPowerDcLog != null;
         run.StartedObserved |= state.Started;
         await PersistEvidenceAsync(run, state, cancellationToken).ConfigureAwait(false);
         if (!identitiesReadable) return PendingIdentity();
@@ -186,9 +205,13 @@ public sealed class PowerSiRunner : IPowerSiRunner
             state.CompletionAt = DateTimeOffset.UtcNow;
             state.ObservedLog = output;
             await WriteTokenAsync(run, "COMPLETION_OBSERVED", "completion.txt", cancellationToken).ConfigureAwait(false);
-            return new(RunStage.ReadyToSave, state.CompletedPowerDcLog != null ?
-                "PowerDC 실행 로그에서 IR Drop 결과 기록과 해석 완료를 확인했습니다." : "Fresh current-run completion evidence was observed.", true, activity);
+            string source = state.CompletedViaPowerSiLog ? "PowerSI simulation completed" :
+                state.CompletedPowerDcLog != null ? "PowerDC IR Drop 결과 기록" :
+                state.CompletedViaUi ? "상태 표시줄 전이" : "사용자 로그 규칙";
+            return new(RunStage.ReadyToSave, $"해석 완료 · PID {run.Process.Pid} · {source} · 저장 전 재확인", true, activity);
         }
+        if (si.Pending && state.Started)
+            return new(RunStage.Running, "PowerSI AFS·AC-DC 후처리 · 최종 해석 완료 로그 대기", true, activity);
         if (state.Started && !state.Completed && uiSignal == ProcessSignal.Completed)
             return new(RunStage.CompletionUnconfirmed,
                 "완료 문구가 있지만 이번 실행의 미완료 → 완료 전이를 확인하지 못했습니다. 계속 재확인합니다. 실제 완료와 결과 저장을 직접 확인한 경우 수동 완료 처리할 수 있습니다.", true, activity);
@@ -204,6 +227,47 @@ public sealed class PowerSiRunner : IPowerSiRunner
         }
     }
 
+    private static RunObservation InspectSaved(JobItem job, RunRecord run, ProcessSnapshot snapshot,
+        HashSet<string> markers, bool alive, bool rootAlive, bool activity)
+    {
+        string process = $"{job.Tool} PID {run.Process!.Pid}";
+        if (markers.Contains("EXIT_FAILED") && !LegacyEmptyExit(job, run))
+            return new(RunStage.Unknown, $"저장 완료 · {process} 종료 오류 · error.txt와 해당 창을 확인하세요.", alive, activity, true);
+        if (!snapshot.Complete)
+            return new(RunStage.Saving, "저장 완료 · 프로세스 목록 재확인 중", true, activity, true);
+        if (!alive)
+            return new(RunStage.Succeeded, $"{process} 저장 완료 · 해당 프로세스와 하위 프로세스 종료 확인", false, activity, true);
+        if (!rootAlive && run.Children.Count == 0)
+            return new(RunStage.Saving, $"해석·저장 완료 · {process} 종료 후 목록 재확인 중", true, activity, true);
+        string waiting = rootAlive ? process : "하위 프로세스 PID " + string.Join(", ", run.Children.Select(child => child.Pid));
+        if (rootAlive && markers.Contains("EXIT_FAILED"))
+            return new(RunStage.Saving, $"저장 완료 · 이전 버전에서 열린 {process} 창을 정상 종료한 뒤 [지금 확인]을 누르세요.", true, activity, true);
+        return new(RunStage.Saving, $"해석·저장 완료 · {waiting} 종료 확인 대기", true, activity, true);
+    }
+
+    private static bool LegacyEmptyExit(JobItem job, RunRecord run)
+    {
+        // Before v0.2.9 PowerSI wrote a single LF even when catch returned an empty message.
+        // A missing, inaccessible or truncated file must not be mistaken for that signature.
+        if (job.Tool != SimulationTool.PowerSI || run.RequiresScriptPid) return false;
+        try
+        {
+            using var file = File.OpenRead(Path.Combine(run.DirectoryPath, "error.txt"));
+            return file.ReadByte() == '\n' && file.ReadByte() == -1;
+        }
+        catch (IOException) { return false; }
+        catch (UnauthorizedAccessException) { return false; }
+    }
+
+    private static string? ScriptPidError(RunRecord run, HashSet<string> markers)
+    {
+        var recorded = markers.Where(marker => marker.StartsWith("SCRIPT_PID ", StringComparison.Ordinal)).ToArray();
+        if (!run.RequiresScriptPid && recorded.Length == 0) return null;
+        if (recorded.Length == 1 && recorded[0] == "SCRIPT_PID " + run.Process!.Pid.ToString(CultureInfo.InvariantCulture)) return null;
+        string actual = recorded.Length == 1 ? recorded[0]["SCRIPT_PID ".Length..] : "미확인";
+        return $"실행 PID {run.Process!.Pid} · Tcl PID {actual} · 프로세스 일치 여부를 확인할 수 없어 제어를 보류합니다.";
+    }
+
     public async Task RequestSaveAndExitAsync(JobItem job, CancellationToken cancellationToken)
     {
         var run = job.Run ?? throw new InvalidOperationException("Run record is missing.");
@@ -212,37 +276,52 @@ public sealed class PowerSiRunner : IPowerSiRunner
         if (run.Process == null) throw new InvalidOperationException("Owned simulation process identity is missing.");
         var identity = identityState(run.Process);
         // Without a delivered control token, the next inspection must observe completion again.
-        if (!identity.Readable) return;
+        if (!identity.Readable) throw new CompletionChangedException($"저장 전 PID {run.Process.Pid} 재확인 대기 · {identity.Detail}");
         if (!identity.Alive) throw new InvalidOperationException("Owned simulation process identity changed.");
         if (!evidence.TryGetValue(run.Id, out var state) || !state.Completed || state.CompletionAt == null ||
-            DateTimeOffset.UtcNow - state.CompletionAt > TimeSpan.FromSeconds(10)) throw new InvalidOperationException("Completion evidence must be observed again before saving.");
+            DateTimeOffset.UtcNow - state.CompletionAt > TimeSpan.FromSeconds(10)) throw new CompletionChangedException("저장 전 완료 상태 재확인 대기");
         var status = await readStatus(run.Process, cancellationToken).ConfigureAwait(false);
         if (WindowsProcessProbe.ClassifyStatus(status) is ProcessSignal.Running or ProcessSignal.Suspended or ProcessSignal.LicenseWaiting or ProcessSignal.Error)
         {
             InvalidateCompletion(run, state);
-            throw new InvalidOperationException("The simulation application no longer reports completion; its process is preserved.");
+            throw new CompletionChangedException("저장 직전 실행 또는 대기 신호 감지 · 완료 상태 재확인 대기");
         }
         if (state.CompletedViaUi && (status == null || !status.Split('\n').Any(line => line.Trim().Equals("Simulation Done.", StringComparison.Ordinal))))
         {
             InvalidateCompletion(run, state);
-            throw new InvalidOperationException("The completion status could not be confirmed immediately before saving.");
+            throw new CompletionChangedException("저장 직전 상태 표시줄 완료 문구 재확인 대기");
         }
         string output = ReadTail(Path.Combine(run.DirectoryPath, "output.log"));
+        if (job.Tool == SimulationTool.PowerSI && (PowerSiProgress(output, run.CreatedAt, state.WaitingForPowerSiEnd).Pending ||
+            state.CompletedViaPowerSiLog && output != state.ObservedLog))
+        {
+            InvalidateCompletion(run, state);
+            throw new CompletionChangedException("PowerSI 해석 로그 변경 · 완료 상태 재확인 대기");
+        }
         if (state.CompletedPowerDcLog != null && ReadPowerDcLog(job) != state.CompletedPowerDcLog)
         {
             InvalidateCompletion(run, state);
-            throw new InvalidOperationException("PowerDC 해석 로그가 변경되어 저장 전 완료 상태를 다시 확인해야 합니다.");
+            throw new CompletionChangedException("PowerDC 해석 로그가 변경되어 저장 전 완료 상태를 다시 확인해야 합니다.");
         }
         if (state.Rule != null)
         {
             var log = EvaluateLogEvidence(output, state.Rule, state.RuleStarted);
             if (!log.Reliable || log.NewerStart || log.Blocked ||
-                (!state.CompletedViaUi && state.CompletedPowerDcLog == null && (!log.Completed || output != state.ObservedLog)))
+                (!state.CompletedViaUi && !state.CompletedViaPowerSiLog && state.CompletedPowerDcLog == null && (!log.Completed || output != state.ObservedLog)))
             {
                 InvalidateCompletion(run, state);
-                throw new InvalidOperationException("The current-run log changed or no longer confirms completion; observe it again before saving.");
+                throw new CompletionChangedException("사용자 로그 규칙 변경 또는 진행 신호 감지 · 완료 상태 재확인 대기");
             }
         }
+        // Status reading can outlive a GUI. Recheck both the OS identity and the Tcl host at delivery.
+        identity = identityState(run.Process);
+        if (!identity.Alive || !identity.Readable)
+            throw new CompletionChangedException($"저장 직전 PID {run.Process.Pid} 변경 또는 조회 실패 · 재확인 대기");
+        var markers = ReadMarkers(run);
+        if (ScriptPidError(run, markers) is { } error) throw new CompletionChangedException(error);
+        if (!markers.Contains("OPENED") || !markers.Contains("BEGIN_REQUESTED") ||
+            markers.Overlaps(["START_REJECTED", "BEGIN_FAILED", "SAVED", "SAVE_FAILED", "EXIT_FAILED", "EXIT_PENDING"]))
+            throw new CompletionChangedException("저장 직전 실행 기록 변경 · 재확인 대기");
         await WriteTokenAsync(run, "SAVE_EXIT", "control.txt", cancellationToken).ConfigureAwait(false);
         run.SaveRequested = true;
     }
@@ -257,13 +336,15 @@ public sealed class PowerSiRunner : IPowerSiRunner
         if (run.Children.Select(identityState).Any(identity => identity.Alive || !identity.Readable))
             return new(CleanupState.Unsafe, "An owned solver child is alive or unreadable; cleanup is blocked.");
         if (!alive && snapshot.Complete && identities.All(identity => identity.Readable)) return new(CleanupState.Closed, "All owned processes have exited.");
-        if (!ReadMarkers(run).Contains("START_REJECTED") || run.StartedObserved || run.SaveRequested)
+        var markers = ReadMarkers(run);
+        if (run.Process != null && ScriptPidError(run, markers) is { } error) return new(CleanupState.Unsafe, error);
+        if (!markers.Contains("START_REJECTED") || run.StartedObserved || run.SaveRequested)
             return new(CleanupState.Unsafe, "No confirmed rejected start; the simulation process is preserved.");
         if (snapshot.Processes.Any(p => run.Children.Any(child => WindowsProcessProbe.SameIdentity(child, p.Identity))))
             return new(CleanupState.Unsafe, "An owned solver child remains; cleanup waits for manual confirmation.");
         if (!snapshot.Complete || run.Process == null || !identityState(run.Process).Alive)
             return new(CleanupState.Unsafe, "Process ownership cannot be confirmed.");
-        if (ReadMarkers(run).Contains("CLEANUP_FAILED")) return new(CleanupState.Unsafe, "The simulation application rejected no-save cleanup; inspect its GUI.");
+        if (markers.Contains("CLEANUP_FAILED")) return new(CleanupState.Unsafe, "The simulation application rejected no-save cleanup; inspect its GUI.");
         await WriteTokenAsync(run, "ABORT_NO_SAVE", "control.txt", cancellationToken).ConfigureAwait(false);
         run.CleanupRequestedAt ??= DateTimeOffset.UtcNow;
         return new(CleanupState.Pending, "Requested no-save exit of this run only; waiting for process exit.");
@@ -279,7 +360,7 @@ public sealed class PowerSiRunner : IPowerSiRunner
         run.Children.RemoveAll(child =>
         {
             var current = snapshot.Processes.FirstOrDefault(sample => sample.Identity.Pid == child.Pid && sample.Accessible);
-            if (current != null) return !WindowsProcessProbe.SameIdentity(child, current.Identity);
+            if (current != null) return child.StartedAt != current.Identity.StartedAt;
             var state = identityState(child);
             return state.Readable && !state.Alive;
         });
@@ -290,6 +371,12 @@ public sealed class PowerSiRunner : IPowerSiRunner
             foreach (var sample in snapshot.Processes)
             {
                 if (IsOwned(run, sample.Identity)) continue;
+                if (sample.SimulationRoot != null)
+                {
+                    if (IsOwned(run, sample.SimulationRoot))
+                    { run.Children.Add(sample.Identity); changed = true; }
+                    continue;
+                }
                 var parent = snapshot.Processes.FirstOrDefault(p => p.Identity.Pid == sample.ParentPid);
                 if (parent != null && IsOwned(run, parent.Identity) && sample.Identity.StartedAt >= parent.Identity.StartedAt)
                 { run.Children.Add(sample.Identity); changed = true; }
@@ -312,7 +399,8 @@ public sealed class PowerSiRunner : IPowerSiRunner
             if (new FileInfo(path).Length > 4096) return new();
             var saved = JsonSerializer.Deserialize<Freshness>(File.ReadAllText(path));
             return saved?.RunId == run.Id ? new EvidenceState
-            { SawNonCompletedUi = saved.SawNonCompletedUi, Started = saved.Started, RuleStarted = saved.RuleStarted } : new();
+            { SawNonCompletedUi = saved.SawNonCompletedUi, Started = saved.Started, RuleStarted = saved.RuleStarted,
+                WaitingForPowerSiEnd = saved.WaitingForPowerSiEnd } : new();
         }
         catch (IOException) { return new(); }
         catch (UnauthorizedAccessException) { return new(); }
@@ -324,7 +412,7 @@ public sealed class PowerSiRunner : IPowerSiRunner
         if (string.IsNullOrWhiteSpace(run.DirectoryPath)) return;
         Directory.CreateDirectory(run.DirectoryPath);
         string path = Path.Combine(run.DirectoryPath, "freshness.json");
-        string text = JsonSerializer.Serialize(new Freshness(run.Id, state.SawNonCompletedUi, state.Started, state.RuleStarted));
+        string text = JsonSerializer.Serialize(new Freshness(run.Id, state.SawNonCompletedUi, state.Started, state.RuleStarted, state.WaitingForPowerSiEnd));
         if (File.Exists(path) && await File.ReadAllTextAsync(path, cancellationToken).ConfigureAwait(false) == text) return;
         await File.WriteAllTextAsync(path + ".tmp", text, new UTF8Encoding(false), cancellationToken).ConfigureAwait(false);
         File.Move(path + ".tmp", path, true);
@@ -361,6 +449,25 @@ public sealed class PowerSiRunner : IPowerSiRunner
 
     private static string ReadPowerDcLog(JobItem job) => ReadTail(Path.Combine(job.Run!.DirectoryPath,
         "native", Path.GetFileNameWithoutExtension(job.FilePath) + "_SimulationStatus.log"));
+
+    private static (bool Pending, bool Completed) PowerSiProgress(string output, DateTimeOffset createdAt, bool pending)
+    {
+        // AFS and fitting can finish minutes before PowerSI finishes. Only a complete, current
+        // terminal record followed by whitespace or the native separator can release this hold.
+        bool terminal = false;
+        foreach (string line in output.Split('\n', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries))
+        {
+            if (line.Length >= 4 && line.All(c => c == '=')) continue;
+            string? message = CurrentLogMessage(line, createdAt);
+            if (message == "AFS Finished" || message == "AC-DC Fitting complete" ||
+                message?.StartsWith("AC-DC Fitting in progress", StringComparison.Ordinal) == true)
+                pending = true;
+            terminal = message == "PowerSI simulation completed";
+            if (terminal) pending = true;
+        }
+        bool completed = terminal && output.EndsWith('\n');
+        return (pending && !completed, completed);
+    }
 
     private static bool PowerDcIrDropCompleted(string log, DateTimeOffset createdAt)
     {
@@ -444,6 +551,7 @@ public sealed class PowerSiRunner : IPowerSiRunner
     {
         state.Completed = false;
         state.CompletedViaUi = false;
+        state.CompletedViaPowerSiLog = false;
         state.CompletedPowerDcLog = null;
         state.CompletionAt = null;
         state.ObservedLog = null;
@@ -494,13 +602,18 @@ public sealed class PowerSiRunner : IPowerSiRunner
         SettingsValidator.ValidateThreadCount(threadCount);
         string threads = threadCount.ToString(CultureInfo.InvariantCulture);
         static string Encoded(string value) => Convert.ToBase64String(Encoding.UTF8.GetBytes(value));
-        // PowerDC 25.1 posts its close request and returns an empty Tcl error. Unwind vwait so the GUI can exit.
-        string ExitCommand(string failure) => tool == SimulationTool.PowerDC
-            ? $$$"""
-                set ::scheduler_done 1
-                if {[catch {sigrity::exit -noSave {!}} message] && $message ne ""} {scheduler_error $message; scheduler_mark {{{failure}}}}
-                """
-            : $$$"""if {[catch {sigrity::exit -noSave {!}} message]} {scheduler_error $message; scheduler_mark {{{failure}}}}""";
+        // Both 25.1 GUIs can return an empty Tcl error on exit. Release vwait and verify exit in Windows.
+        static string ExitCommand(string failure) => $$$"""
+            set ::scheduler_done 1
+            if {[catch {sigrity::exit -noSave {!}} message]} {
+                if {$message ne ""} {
+                    scheduler_error $message
+                    scheduler_mark {{{failure}}}
+                } else {
+                    scheduler_mark {{{(failure == "EXIT_FAILED" ? "EXIT_PENDING" : "CLEANUP_PENDING")}}}
+                }
+            }
+            """;
         string logOptions = tool == SimulationTool.PowerDC
             ? "-caseOutputFolder $::scheduler_dir -OutputFolderTitle {native}"
             : "-runtimeErrorLogName {runtime-errors.log}";
@@ -564,6 +677,7 @@ public sealed class PowerSiRunner : IPowerSiRunner
                 }
                 after 500 scheduler_poll
             }
+            scheduler_mark "SCRIPT_PID [pid]"
             set ::scheduler_rejected 0
             if {[catch {
                 set step "Could not open SPD: $::scheduler_spd"

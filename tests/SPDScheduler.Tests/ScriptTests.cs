@@ -12,6 +12,7 @@ internal static class ScriptTests
         yield return Test("Generated Tcl preserves saved workflow settings", PreservesWorkflow);
         yield return Test("Generated Tcl requires a matching command before save", RequiresAuthorization);
         yield return Test("Returning from begin does not generate a saved marker", BeginReturnIsNotSuccess);
+        yield return Test("Both GUIs report the Tcl PID and unwind vwait before exit", ExitHandling);
     }
 
     private static (string, Func<Task>) Test(string name, Action test) =>
@@ -50,6 +51,25 @@ internal static class ScriptTests
         Check.That(script.Contains("$command eq \"ABORT_NO_SAVE $::scheduler_id\" && $::scheduler_rejected", StringComparison.Ordinal),
             "No-save close must require both explicit authorization and rejected startup");
         Check.That(script.Contains("catch {sigrity::save {!}}", StringComparison.Ordinal), "Save errors must be caught");
+    }
+
+    private static void ExitHandling()
+    {
+        foreach (var tool in Enum.GetValues<SPDScheduler.Core.SimulationTool>())
+        {
+            string script = PowerSiRunner.CreateScript(Guid.NewGuid(), "synthetic.spd", "synthetic-run", tool);
+            int pid = script.IndexOf("scheduler_mark \"SCRIPT_PID [pid]\"", StringComparison.Ordinal);
+            Check.That(pid >= 0 && pid < script.IndexOf("sigrity::open document", StringComparison.Ordinal), "Record the interpreter PID before opening the document");
+            foreach (string marker in new[] { "SAVED", "EXIT_NO_SAVE_REQUESTED" })
+            {
+                int branch = script.IndexOf("scheduler_mark " + marker, StringComparison.Ordinal);
+                int release = script.IndexOf("set ::scheduler_done 1", branch, StringComparison.Ordinal);
+                int exit = script.IndexOf("sigrity::exit -noSave", branch, StringComparison.Ordinal);
+                Check.That(release > branch && release < exit, "Release the event loop for " + marker);
+            }
+            Check.That(script.Contains("if {$message ne \"\"}") && script.Contains("scheduler_mark EXIT_PENDING"),
+                "Empty Tcl exit results must be verified against process state");
+        }
     }
 
     private static void BeginReturnIsNotSuccess()
