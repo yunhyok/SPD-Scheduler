@@ -4,7 +4,7 @@
 
 Windows 트레이에서 PowerSI·PowerDC SPD 파일의 순차 실행과 예약 실행을 관리합니다. C# WinForms / .NET 10, Windows 10·11 x64를 대상으로 합니다.
 
-**소스 버전 v0.2.9.** [변경 내용](docs/releases/v0.2.9.md) · [공개 배포 파일](https://github.com/yunhyok/SPD-Scheduler/releases/latest) · [검증 기록](docs/VALIDATION.md)
+**소스 버전 v0.2.10.** [변경 내용](docs/releases/v0.2.10.md) · [공개 배포 파일](https://github.com/yunhyok/SPD-Scheduler/releases/latest) · [검증 기록](docs/VALIDATION.md)
 
 ## 사용법
 
@@ -13,6 +13,8 @@ Windows 트레이에서 PowerSI·PowerDC SPD 파일의 순차 실행과 예약 �
 3. SPD 파일을 목록에 드롭하거나 **파일 추가**로 선택합니다. 새 항목은 항상 **PowerSI**입니다. PowerDC로 실행하려면 대기 행을 **우클릭 → 실행 프로그램 → PowerDC**로 변경합니다. 프로그램 열을 더블클릭해도 선택 메뉴가 열립니다. 대기 항목 여러 개를 함께 변경할 수 있으며, 대기 작업은 **우클릭 → 순서 위로/아래로** 또는 `Alt+↑`/`Alt+↓`로 실행 순서를 바꿀 수 있습니다. 드롭 순서와 긴 파일명 스크롤, 전체 경로 툴팁·복사는 유지됩니다.
 4. 필요한 행에 **예약**을 설정하고 **시작**을 누릅니다. 예약 시간이 지난 작업이 먼저 실행되며, 같은 예약 시간이면 등록 순서입니다. 미래 예약은 일반 대기 작업을 막지 않습니다.
 5. **일시 중지**는 다음 작업 시작만 막습니다. 현재 시뮬레이션의 완료 확인·저장·정리는 계속됩니다.
+
+**탐색기에서 끌어올 때 금지 표시가 뜨면** 창 아래에 **관리자 권한으로 실행 중**이 표시되는지 확인하세요. [Windows는 일반 권한 앱에서 관리자 권한 앱으로 끌어놓기를 차단합니다.](https://learn.microsoft.com/windows/win32/com/the-com-elevation-moniker#when-to-use-the-elevation-moniker) 이 경우 트레이 메뉴의 **종료**로 앱을 완전히 닫고 시작 메뉴에서 일반 권한으로 다시 실행하세요. **파일 추가**(`Ctrl+O`)로도 여러 파일을 등록할 수 있습니다.
 
 ## 파일별 리소스 사용
 

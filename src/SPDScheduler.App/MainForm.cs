@@ -1,3 +1,4 @@
+using System.Security.Principal;
 using SPDScheduler.Core;
 
 namespace SPDScheduler.App;
@@ -59,7 +60,6 @@ internal sealed class MainForm : Form
         ForeColor = TextColor;
         Icon = System.Drawing.Icon.ExtractAssociatedIcon(Application.ExecutablePath) ?? SystemIcons.Application;
         KeyPreview = true;
-        AllowDrop = true;
 
         var layout = new TableLayoutPanel { Dock = DockStyle.Fill, Padding = new Padding(20, 16, 20, 12), ColumnCount = 1, RowCount = 6 };
         layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
@@ -122,7 +122,10 @@ internal sealed class MainForm : Form
         var footer = new TableLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, ColumnCount = 2, Margin = Padding.Empty };
         footer.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         footer.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-        footer.Controls.Add(new Label { Text = safeMode ? "안전 모드 · PowerSI/PowerDC 실행과 제어 차단 · 기본 64 스레드" : ".spd 기본: PowerSI · 64 스레드 · 대기 작업 우클릭으로 프로그램·스레드·순서 변경\n창을 닫아도 트레이에서 계속 실행됩니다", AutoSize = true, ForeColor = MutedTextColor, Margin = new Padding(0, 4, 0, 0) });
+        using var identity = WindowsIdentity.GetCurrent();
+        bool elevated = new WindowsPrincipal(identity).IsInRole(WindowsBuiltInRole.Administrator);
+        string hint = elevated ? "관리자 권한으로 실행 중 · 끌어놓기가 차단되면 [파일 추가] (Ctrl+O) 사용" : "창을 닫아도 트레이에서 계속 실행됩니다";
+        footer.Controls.Add(new Label { Text = safeMode ? "안전 모드 · PowerSI/PowerDC 실행과 제어 차단 · 기본 64 스레드" : $".spd 기본: PowerSI · 64 스레드 · 대기 작업 우클릭으로 프로그램·스레드·순서 변경\n{hint}", AutoSize = true, ForeColor = MutedTextColor, Margin = new Padding(0, 4, 0, 0) });
         var help = new LinkLabel { Text = "연동 안내", AutoSize = true, Margin = new Padding(4, 4, 0, 0), LinkColor = FocusColor, ActiveLinkColor = TextColor };
         help.LinkClicked += (_, _) => ShowIntegrationHelp();
         footer.Controls.Add(help);
@@ -236,17 +239,13 @@ internal sealed class MainForm : Form
             else if (e.ColumnIndex == 2) RunUiAsync(ScheduleAsync);
             else if (e.ColumnIndex is 3 or 4) rowMenu.Show(grid, grid.PointToClient(Cursor.Position));
         };
-        DragEnter += (_, e) => e.Effect = e.Data?.GetDataPresent(DataFormats.FileDrop) == true ? DragDropEffects.Copy : DragDropEffects.None;
-        DragDrop += (_, e) =>
+        foreach (Control target in new Control[] { this, grid })
         {
-            if (e.Data?.GetData(DataFormats.FileDrop) is string[] paths) RunUiAsync(() => AddPathsAsync(paths));
-        };
-        grid.DragEnter += (_, e) => e.Effect = e.Data?.GetDataPresent(DataFormats.FileDrop) == true ? DragDropEffects.Copy : DragDropEffects.None;
-        grid.DragDrop += (_, e) =>
-        {
-            if (e.Data?.GetData(DataFormats.FileDrop) is string[] paths) RunUiAsync(() => AddPathsAsync(paths));
-        };
-        grid.AllowDrop = true;
+            target.AllowDrop = true;
+            target.DragEnter += FileDrop.UpdateEffect;
+            target.DragOver += FileDrop.UpdateEffect;
+            target.DragDrop += DropFiles;
+        }
         FormClosing += (_, e) => { if (!closeForExit && e.CloseReason == CloseReason.UserClosing) { e.Cancel = true; Hide(); } };
         Resize += (_, _) => { if (WindowState == FormWindowState.Minimized) Hide(); };
         KeyDown += (_, e) =>
@@ -680,6 +679,21 @@ internal sealed class MainForm : Form
                 if (!remove || job.Status is JobStatus.Running or JobStatus.NeedsAttention) engine.ResolveManually(job.Id, job.RunId, remove);
                 else engine.Remove(job.Id);
         });
+    }
+
+    private void DropFiles(object? sender, DragEventArgs e)
+    {
+        FileDrop.UpdateEffect(sender, e);
+        if (e.Effect == DragDropEffects.None || e.Data is null) return;
+        // Read the shell data before returning to Explorer, then show any dialogs outside the drag loop.
+        var paths = FileDrop.ReadPaths(e.Data);
+        if (paths.Length == 0)
+        {
+            e.Effect = DragDropEffects.None;
+            BeginInvoke(() => ShowError("파일 경로를 읽지 못했습니다. [파일 추가] (Ctrl+O)로 .spd 파일을 선택하세요."));
+            return;
+        }
+        BeginInvoke(() => RunUiAsync(() => AddPathsAsync(paths)));
     }
 
     private async Task AddFilesAsync()

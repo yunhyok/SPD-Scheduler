@@ -57,14 +57,14 @@
 
 ```powershell
 ./tools/Publish-Release.ps1 `
-  -InstallerPath ./artifacts/installer/SPD-Scheduler-Setup-0.2.9.exe `
+  -InstallerPath ./artifacts/installer/SPD-Scheduler-Setup-0.2.10.exe `
   -EvidencePath C:/Validation/SPD-Scheduler-evidence.json `
   -ValidateOnly
 ```
 
-같은 명령에서 `-ValidateOnly`를 제외하면 `v0.2.9` 정식 Release에 설치파일과 SHA-256을 게시합니다. 스크립트는 깨끗한 현재 HEAD, 빌드 manifest, 커밋·해시 일치를 검사합니다. `-EvidencePath`를 제공하면 증거와 설치파일의 일치 및 필수 통과 결과도 검사합니다. 실제 검증 후 소스나 설치파일을 바꾸면 다시 빌드·검증해야 합니다. 이 검사는 사람의 실측을 대체하지 않습니다.
+같은 명령에서 `-ValidateOnly`를 제외하면 `v0.2.10` 정식 Release에 설치파일과 SHA-256을 게시합니다. 스크립트는 깨끗한 현재 HEAD, 빌드 manifest, 커밋·해시 일치를 검사합니다. `-EvidencePath`를 제공하면 증거와 설치파일의 일치 및 필수 통과 결과도 검사합니다. 실제 검증 후 소스나 설치파일을 바꾸면 다시 빌드·검증해야 합니다. 이 검사는 사람의 실측을 대체하지 않습니다.
 
-사용자 요청에 따라 실측 전에도 설치·업데이트용 정식 Release를 게시할 수 있습니다. 이 경우 `-EvidencePath`를 생략하며, 릴리스 설명에 PowerSI 연동 검증이 아직 남아 있다고 자동 표시합니다. 미검증 증거를 통과로 변경하지 않습니다. 변경 설명은 `-NotesPath docs/releases/v0.2.9.md`로 지정할 수 있습니다.
+사용자 요청에 따라 실측 전에도 설치·업데이트용 정식 Release를 게시할 수 있습니다. 이 경우 `-EvidencePath`를 생략하며, 릴리스 설명에 PowerSI 연동 검증이 아직 남아 있다고 자동 표시합니다. 미검증 증거를 통과로 변경하지 않습니다. 변경 설명은 `-NotesPath docs/releases/v0.2.10.md`로 지정할 수 있습니다.
 
 ## 현 개발 환경에서의 검증 범위
 
@@ -116,3 +116,10 @@ PowerDC 추가(v0.2.0)는 합성 테스트 202개와 안전 UI 100%·150% 배율
 - 설치 파일과 포터블 ZIP의 SHA-256 일치 확인. 한글 경로에 현재 사용자용 설치·재설치·제거 후 사용자 파일 보존 확인. 설치본과 ZIP의 본체 및 상태 판독기 해시·버전 대조, 상태 판독기 실행 확인.
 - Inno Setup에서 관리자 설치 중 사용자별 자동 시작 설정(HKCU)을 변경하는 기존 구성에 대한 경고 발생. 다른 관리자 계정으로 설치할 때의 로그인 자동 시작은 미검증.
 - 실제 PowerSI 자동 종료와 후속 SPD 실행은 별도 실기 검증 필요. 원본 로그와 설계 정보는 저장소에 포함하지 않음.
+
+### 2026-12-20 / 탐색기 파일 끌어놓기 검증
+
+- v0.2.10 Release 빌드 경고·오류 0건. 자동 회귀 테스트 251개 통과.
+- Windows 셸의 `Shell IDList Array`만 전달하는 조건으로 OLE 드롭 비교. v0.2.9는 창과 대기열 모두 진입·이동 시 `None` 반환. 수정본은 두 곳 모두 `Copy` 반환, 단일 파일과 복수 파일 총 3건 등록 확인.
+- 안전 모드 시험 창에 Windows 탐색기 파일 보기를 연결해 한글·공백 파일 1건과 복수 파일 2건을 빈 목록과 기존 행에 각각 드롭. 원본 위치와 대기 순서 유지, 재드롭 시 중복 안내 확인.
+- 트레이 복귀 후 드롭, 이동만 허용하는 원본 거부, 260자를 넘는 경로의 전체 문자열 복원 검사. 장경로 파일의 PowerSI·PowerDC 실행과 권한이 다른 프로세스 간 드롭은 미검증.

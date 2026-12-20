@@ -13,6 +13,8 @@ internal static class AppLayoutTests
         yield return ("Thread context menu persists per-job choices and protects active jobs", () => OnSta(CheckThreadMenu));
         yield return ("Context menu and toolbar track selection state and reorder queued jobs", () => OnSta(CheckSelectionAndReorderMenu));
         yield return ("Visible empty grid handles adding first files without null-tag selection errors", () => OnSta(CheckVisibleEmptyGridAdd));
+        yield return ("Explorer shell items and file lists drop onto the queue before and after tray restore", () => OnSta(CheckExplorerDrops));
+        yield return ("Native file drops preserve paths longer than MAX_PATH", () => OnSta(FileDropTests.CheckLongPaths));
         yield return ("Settings dialog keeps controls visible at simulated layout scales", () => OnSta(CheckSettingsDialogLayout));
         yield return ("A SAVED marker refreshes the row from saving to waiting for exit", () => OnSta(CheckSaveProgress));
     }
@@ -231,6 +233,54 @@ internal static class AppLayoutTests
         {
             form.CloseForExit();
         }
+    }
+
+    private static void CheckExplorerDrops()
+    {
+        using var rig = new TestRig();
+        rig.InitializeAsync().GetAwaiter().GetResult();
+        using var form = new MainForm(rig.Engine, true, action => { action(); return Task.CompletedTask; },
+            () => Task.CompletedTask, rig.DirectoryPath);
+        form.ShowInTaskbar = false;
+        form.StartPosition = FormStartPosition.Manual;
+        form.Location = new Point(-32000, -32000);
+        _ = form.Handle;
+        form.Reveal();
+        var grid = Descendants(form).OfType<DataGridView>().Single();
+        string first = rig.CreateFile("한글 파일.SPD");
+        string second = rig.CreateFile("two.spd");
+        string third = rig.CreateFile("three.spd");
+        var shell = FileDropTests.ShellOnly(first);
+        var files = new DataObject(DataFormats.FileDrop, new[] { second, third });
+        Check.That(!shell.GetDataPresent(DataFormats.FileDrop), "Fixture must only offer shell IDs");
+        Check.That(grid.AllowDrop && form.AllowDrop, "Both windows must register for drops");
+
+        void Drop(IDropTarget target, IDataObject data, DragDropEffects allowed, DragDropEffects expected)
+        {
+            var e = new DragEventArgs(data, 1, 0, 0, allowed, DragDropEffects.None);
+            target.OnDragEnter(e);
+            Check.Equal(expected, e.Effect, "DragEnter effect");
+            e.Effect = DragDropEffects.None;
+            target.OnDragOver(e);
+            Check.Equal(expected, e.Effect, "DragOver effect");
+            target.OnDragDrop(e);
+            Check.Equal(expected, e.Effect, "Drop effect");
+            Application.DoEvents();
+            form.RefreshQueue();
+        }
+
+        Drop(grid, new DataObject(DataFormats.Text, first), DragDropEffects.Copy, DragDropEffects.None);
+        Drop(form, files, DragDropEffects.Move, DragDropEffects.None);
+        Check.Equal(0, rig.Engine.Jobs.Count, "Text and move-only sources must not add jobs");
+        Drop(grid, shell, DragDropEffects.Copy | DragDropEffects.Move, DragDropEffects.Copy);
+        Check.Equal(1, grid.Rows.Count, "A shell-only drop adds the first row");
+        form.Hide();
+        form.Reveal();
+        Drop(form, files, DragDropEffects.Link, DragDropEffects.Link);
+        Check.That(rig.Store.Load().Jobs.Select(j => j.FileName).SequenceEqual(
+            ["한글 파일.SPD", "two.spd", "three.spd"], StringComparer.OrdinalIgnoreCase), "Persist all files in drop order");
+        Check.That(rig.Engine.Jobs.All(j => File.Exists(j.FilePath)), "Original files remain in place");
+        form.CloseForExit();
     }
 
     private static void CheckSettingsDialogLayout()
