@@ -11,6 +11,11 @@ internal static class ReliabilityAndUxTests
         yield return ("Queue reorder blocks during launch preflight and rolls back on save failure", ReorderGuardsAndRollback);
         yield return ("Retry rejects duplicating an active or queued SPD and tool", RetryDuplicateGuard);
         yield return ("Queue mutations roll back in-memory state when persistence fails", MutationRollbacks);
+        yield return ("Mixed SPD batches roll back on save failure and retry without phantom duplicates", BatchAddRollback);
+        yield return ("Interrupting final observation cannot reuse a late all-clear or launch twice", InterruptedPreflight);
+        yield return ("Cancellation during executable validation never records a phantom launch", CancelDuringValidation);
+        yield return ("Shutdown after a launch still commits the process identity", ShutdownDuringLaunch);
+        yield return ("Paused queue clears delayed observation notice after recovery", PausedCheckRecovery);
         yield return ("SPD rule matching succeeds while another process holds a shared read-write handle", SharedReadWriteSpdRule);
         yield return ("InspectAsync handles a missing run directory without crashing", MissingRunDirectorySafety);
         yield return ("Generated Tcl protects control.txt reads so transient locks cannot stop polling", TclControlReadGuard);
@@ -123,6 +128,126 @@ internal static class ReliabilityAndUxTests
             Check.Throws<IOException>(() => rig.Engine.UpdateSettings(updated), "UpdateSettings save failure throws");
             Check.Equal(60, rig.Engine.Settings.IdleSeconds, "UpdateSettings rolls back");
         }
+    }
+
+    private static async Task BatchAddRollback()
+    {
+        using var rig = new TestRig();
+        await rig.InitializeAsync();
+        var existing = rig.Add("기존.SPD");
+        rig.Engine.Start();
+        string a = rig.CreateFile("first.spd"), b = rig.CreateFile("두 번째.SPD");
+        string[] files = [a, existing.FilePath, b, a.ToUpperInvariant(), rig.CreateFile("wrong.txt")];
+        using (File.Open(rig.Store.QueuePath, FileMode.Open, FileAccess.Read, FileShare.None))
+        {
+            Check.Equal(1, rig.Engine.AddFiles([existing.FilePath]).Count, "All-rejected input must not write");
+            Check.Throws<IOException>(() => rig.Engine.AddFiles(files), "A locked queue must report the failed save");
+            Check.That(!rig.Engine.IsArmed && rig.Engine.StatusText.Contains("저장 실패"), "Report the failure and pause");
+            Check.Equal(existing.Id, rig.Engine.Jobs.Single().Id, "Unsaved additions must be removed from memory");
+        }
+        Check.Equal(existing.Id, rig.Store.Load().Jobs.Single().Id, "Keep the last good queue on disk");
+        Check.Equal(3, rig.Engine.AddFiles(files).Count, "Reject only duplicates and the wrong extension on retry");
+        Check.That(!rig.Engine.IsArmed && rig.Engine.StatusText.Contains("저장 완료"),
+            "Confirm the durable retry without resuming automatic launches");
+        var restored = rig.Store.Load().Jobs;
+        Check.That(restored.Select(j => j.FilePath).SequenceEqual([existing.FilePath, a, b]), "Restore the exact accepted order");
+        Check.That(restored.Select(j => j.Order).SequenceEqual([0L, 1L, 2L]), "Failed adds do not consume order numbers");
+    }
+
+    private static async Task InterruptedPreflight()
+    {
+        using var rig = new TestRig();
+        await rig.InitializeAsync();
+        var job = rig.Add("interrupted.spd");
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        int calls = 0;
+        rig.Probe.BeforeCaptureAsync = capture =>
+        {
+            calls = capture;
+            if (capture != 2) return Task.CompletedTask;
+            entered.SetResult();
+            return release.Task;
+        };
+        rig.Engine.Start();
+        using var cancel = new CancellationTokenSource();
+        var tick = rig.Engine.TickAsync(interruptObservation: cancel.Token);
+        try
+        {
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            cancel.Cancel();
+            await tick.WaitAsync(TimeSpan.FromSeconds(2));
+            rig.Add("next.spd");
+            await rig.TickAsync().WaitAsync(TimeSpan.FromSeconds(2));
+            Check.Equal(2, calls, "Do not pile up new probes behind a stalled one");
+            Check.That(rig.Engine.IsArmed && job.Run is null && rig.Runner.Launched.Count == 0, "Keep launch pending");
+        }
+        finally { release.TrySetResult(); }
+        long deadline = Environment.TickCount64 + 5000;
+        while (rig.Runner.Launched.Count == 0 && Environment.TickCount64 < deadline)
+        {
+            await Task.Delay(10);
+            rig.Clock.Advance(TimeSpan.FromMinutes(1));
+            await rig.TickAsync();
+        }
+        Check.That(calls >= 4, "Require both a fresh observation and a fresh confirmation");
+        Check.Equal(job.Id, rig.Runner.Launched.Single(), "Resume FIFO exactly once");
+    }
+
+    private static async Task CancelDuringValidation()
+    {
+        foreach (bool exiting in new[] { false, true })
+        {
+            using var rig = new TestRig();
+            await rig.InitializeAsync();
+            var job = rig.Add("preflight.spd");
+            rig.Engine.Start();
+            using var cancel = new CancellationTokenSource();
+            rig.Runner.BeforeValidateConfiguration = _ => cancel.Cancel();
+            if (exiting) await rig.Engine.TickAsync(cancel.Token);
+            else await rig.Engine.TickAsync(interruptObservation: cancel.Token);
+            Check.That(job.Run is null && job.Status == JobStatus.Queued && rig.Runner.Launched.Count == 0,
+                "User input during validation must prevent a new launch");
+            Check.That(rig.Store.Load().Jobs.Single().Run is null, "Restart must not see an unbound launch");
+        }
+    }
+
+    private static async Task ShutdownDuringLaunch()
+    {
+        using var rig = new TestRig();
+        await rig.InitializeAsync();
+        var job = rig.Add("launching.spd");
+        rig.Engine.Start();
+        using var stopping = new CancellationTokenSource();
+        rig.Runner.BeforeLaunch = _ => stopping.Cancel();
+        await rig.Engine.TickAsync(stopping.Token);
+        var saved = rig.Store.Load().Jobs.Single();
+        Check.Equal(job.Id, rig.Runner.Launched.Single(), "Exactly one simulated launch");
+        Check.Equal(rig.Probe.Processes.Single().Identity, saved.Run?.Process, "Save the PID before releasing the command");
+    }
+
+    private static async Task PausedCheckRecovery()
+    {
+        using var rig = new TestRig();
+        await rig.InitializeAsync();
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        rig.Probe.BeforeCaptureAsync = _ => { entered.TrySetResult(); return release.Task; };
+        using var cancel = new CancellationTokenSource();
+        var check = rig.Engine.TickAsync(interruptObservation: cancel.Token);
+        await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        cancel.Cancel();
+        await check.WaitAsync(TimeSpan.FromSeconds(2));
+        await rig.TickAsync();
+        Check.That(rig.Engine.StatusText.Contains("조회 지연"), "An unfinished read must be visible");
+        release.SetResult();
+        long deadline = Environment.TickCount64 + 5000;
+        while (rig.Engine.StatusText.Contains("조회 지연") && Environment.TickCount64 < deadline)
+        {
+            await Task.Delay(10);
+            await rig.TickAsync();
+        }
+        Check.That(!rig.Engine.IsArmed && rig.Engine.StatusText.Contains("상태 확인 완료"), "Clear the notice without arming");
     }
 
     private static async Task SharedReadWriteSpdRule()

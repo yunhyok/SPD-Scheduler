@@ -32,7 +32,7 @@ internal sealed class SettingsForm : Form
         MaximizeBox = false;
         BackColor = Color.FromArgb(246, 248, 251);
 
-        var root = new TableLayoutPanel { Dock = DockStyle.Fill, Padding = new Padding(14), ColumnCount = 1, RowCount = 8 };
+        var root = new TableLayoutPanel { Dock = DockStyle.Fill, Padding = new Padding(14, 10, 14, 10), ColumnCount = 1, RowCount = 8 };
         root.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
@@ -145,7 +145,7 @@ internal sealed class SettingsForm : Form
         var locationRow = new TableLayoutPanel
         {
             Dock = DockStyle.Fill, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink,
-            ColumnCount = 2, Margin = new Padding(0, 8, 0, 6)
+            ColumnCount = 2, Margin = new Padding(0, 5, 0, 3)
         };
         locationRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         locationRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
@@ -155,7 +155,7 @@ internal sealed class SettingsForm : Form
             BackColor = BackColor, Dock = DockStyle.Fill, Anchor = AnchorStyles.Left | AnchorStyles.Right,
             Margin = new Padding(0, 5, 8, 0), AccessibleName = "설정 및 대기열 저장 폴더"
         };
-        var openDataFolder = new Button { Text = "폴더 열기", AutoSize = true, MinimumSize = new Size(76, 26), Padding = new Padding(6, 0, 6, 0), Margin = Padding.Empty };
+        var openDataFolder = new Button { Text = "폴더 열기", AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, MinimumSize = new Size(76, 26), Padding = new Padding(6, 0, 6, 0), Margin = Padding.Empty };
         openDataFolder.Click += (_, _) =>
         {
             if (!Directory.Exists(dataDirectory)) return;
@@ -177,9 +177,9 @@ internal sealed class SettingsForm : Form
             FlowDirection = FlowDirection.RightToLeft, Dock = DockStyle.Fill,
             AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, WrapContents = false, Margin = Padding.Empty
         };
-        var cancel = new Button { Text = "취소", DialogResult = DialogResult.Cancel, AutoSize = true, MinimumSize = new Size(80, 30) };
-        var save = new Button { Text = "저장", AutoSize = true, MinimumSize = new Size(80, 30) };
-        var deleteRule = new Button { Text = "선택 규칙 삭제", AutoSize = true, MinimumSize = new Size(100, 30) };
+        var cancel = new Button { Text = "취소", DialogResult = DialogResult.Cancel, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, MinimumSize = new Size(80, 30) };
+        var save = new Button { Text = "저장", AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, MinimumSize = new Size(80, 30) };
+        var deleteRule = new Button { Text = "선택 규칙 삭제", AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, MinimumSize = new Size(100, 30) };
         deleteRule.Click += (_, _) =>
         {
             foreach (DataGridViewRow row in rules.SelectedCells.Cast<DataGridViewCell>().Select(c => c.OwningRow).OfType<DataGridViewRow>().Distinct().Where(r => !r.IsNewRow).ToArray())
@@ -199,14 +199,14 @@ internal sealed class SettingsForm : Form
         input.Margin = new Padding(0, 2, 0, 6);
         panel.Controls.Add(new Label { Text = tool.ToString(), AutoSize = true, MinimumSize = new Size(64, 0), Anchor = AnchorStyles.Left, Margin = new Padding(0, 2, 6, 6) }, 0, row);
         panel.Controls.Add(input, 1, row);
-        var browse = new Button { Text = "찾아보기", AutoSize = true, MinimumSize = new Size(76, 26), Padding = new Padding(6, 0, 6, 0), Margin = new Padding(6, 0, 0, 6), AccessibleName = tool + " 실행 파일 찾아보기" };
+        var browse = new Button { Text = "찾아보기", AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, MinimumSize = new Size(76, 26), Padding = new Padding(6, 0, 6, 0), Margin = new Padding(6, 0, 0, 6), AccessibleName = tool + " 실행 파일 찾아보기" };
         browse.Click += (_, _) =>
         {
             using var picker = new OpenFileDialog { Filter = tool + " 실행 파일 (*.exe)|*.exe", Title = tool + " 실행 파일 선택", CheckFileExists = true };
             if (picker.ShowDialog(this) == DialogResult.OK) input.Text = picker.FileName;
         };
         panel.Controls.Add(browse, 2, row);
-        var discover = new Button { Text = "자동 찾기", AutoSize = true, MinimumSize = new Size(76, 26), Padding = new Padding(6, 0, 6, 0), Margin = new Padding(6, 0, 0, 6), AccessibleName = tool + " 자동 찾기" };
+        var discover = new Button { Text = "자동 찾기", AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, MinimumSize = new Size(76, 26), Padding = new Padding(6, 0, 6, 0), Margin = new Padding(6, 0, 0, 6), AccessibleName = tool + " 자동 찾기" };
         discover.Click += (_, _) =>
         {
             try

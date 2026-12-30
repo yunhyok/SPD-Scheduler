@@ -11,6 +11,7 @@ public sealed class SchedulerEngine
     private readonly HashSet<Guid> _resolved = [];
     private bool _initialized;
     private bool _persistenceFailed;
+    private Task<ProcessSnapshot>? _capture;
     private ProcessSnapshot? _monitoringSnapshot;
     private string? _ownedObservationDetail;
     public QueueDocument Document { get; private set; } = new();
@@ -49,23 +50,31 @@ public sealed class SchedulerEngine
     public IReadOnlyList<string> AddFiles(IEnumerable<string> paths)
     {
         var rejected = new List<string>();
+        var added = new List<JobItem>();
+        var occupied = Jobs.Where(j => j.Tool == SimulationTool.PowerSI && (j.Status == JobStatus.Queued || IsActive(j)))
+            .Select(j => j.FilePath).ToHashSet(StringComparer.OrdinalIgnoreCase);
         var order = Jobs.Count == 0 ? 0 : Jobs.Max(j => j.Order) + 1;
         foreach (var path in paths)
         {
             try
             {
                 var fullPath = Path.GetFullPath(path);
-                if (!string.Equals(Path.GetExtension(fullPath), ".spd", StringComparison.OrdinalIgnoreCase) || !File.Exists(fullPath))
-                { rejected.Add(path); continue; }
-                if (Jobs.Any(j => j.Tool == SimulationTool.PowerSI && (j.Status == JobStatus.Queued || IsActive(j)) &&
-                    string.Equals(j.FilePath, fullPath, StringComparison.OrdinalIgnoreCase)))
+                if (!string.Equals(Path.GetExtension(fullPath), ".spd", StringComparison.OrdinalIgnoreCase))
+                { rejected.Add(path + " (.spd 파일만 등록 가능)"); continue; }
+                if (!File.Exists(fullPath))
+                { rejected.Add(path + " (파일이 없거나 접근할 수 없음)"); continue; }
+                if (!occupied.Add(fullPath))
                 { rejected.Add(path + " (이미 대기/실행 중)"); continue; }
-                Document.Jobs.Add(new JobItem { FilePath = fullPath, Order = order++ });
+                added.Add(new JobItem { FilePath = fullPath, Order = order++ });
             }
             catch (Exception ex) when (ex is ArgumentException or IOException or UnauthorizedAccessException or NotSupportedException or PathTooLongException)
             { rejected.Add(path + " (" + ex.Message + ")"); }
         }
-        Save();
+        if (added.Count == 0) return rejected;
+        int first = Jobs.Count;
+        Document.Jobs.AddRange(added);
+        try { Save(); }
+        catch { Document.Jobs.RemoveRange(first, added.Count); throw; }
         return rejected;
     }
 
@@ -324,25 +333,55 @@ public sealed class SchedulerEngine
 
     public void Save()
     {
+        const string failure = "목록 저장 실패 · 디스크와 접근 권한을 확인하세요.";
         try { _store.Save(Document); }
         catch
         {
             IsArmed = false;
             _persistenceFailed = true;
-            StatusText = "목록 저장 실패 · 디스크와 접근 권한을 확인하세요.";
+            StatusText = failure;
             throw;
         }
+        if (_persistenceFailed && StatusText == failure)
+            StatusText = "목록 저장 완료 · 자동 진행을 재개하려면 시작을 누르세요.";
         Changed?.Invoke(this, EventArgs.Empty);
     }
 
-    public async Task TickAsync(CancellationToken cancellationToken = default)
+    private async Task<ProcessSnapshot> CaptureAsync(CancellationToken stopping, CancellationToken interrupt)
+    {
+        // Native counters can ignore cancellation. Never reuse a late result or stack more reads behind it.
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(stopping, interrupt);
+        var token = deadline.Token;
+        token.ThrowIfCancellationRequested();
+        if (_capture is not { IsCompleted: false })
+        {
+            deadline.CancelAfter(TimeSpan.FromSeconds(30));
+            _capture = Task.Run(() => _probe.CaptureAsync(token), token);
+            try
+            {
+                var snapshot = await _capture.WaitAsync(token);
+                token.ThrowIfCancellationRequested();
+                return snapshot;
+            }
+            catch (OperationCanceledException) when (token.IsCancellationRequested)
+            {
+                stopping.ThrowIfCancellationRequested();
+                interrupt.ThrowIfCancellationRequested();
+            }
+        }
+        return new ProcessSnapshot(_clock.GetUtcNow(), [], false, "상태 조회 지연 · 다음 확인 때 다시 시도합니다.",
+            DiskActivePercent: double.NaN);
+    }
+
+    public async Task TickAsync(CancellationToken cancellationToken = default, CancellationToken interruptObservation = default)
     {
         if (!await _tick.WaitAsync(0, cancellationToken)) return;
         try
         {
             if (!_initialized) await InitializeAsync(cancellationToken);
             if (_persistenceFailed) return;
-            var snapshot = await _probe.CaptureAsync(cancellationToken);
+            var snapshot = await CaptureAsync(cancellationToken, interruptObservation);
+            string? previousError = _monitoringSnapshot?.Error;
             _monitoringSnapshot = snapshot;
             _ownedObservationDetail = null;
             LastCheckedAt = _clock.GetUtcNow();
@@ -360,7 +399,12 @@ public sealed class SchedulerEngine
                 Save();
                 return;
             }
-            if (!IsArmed) return;
+            if (!IsArmed)
+            {
+                if (!snapshot.Complete && !string.IsNullOrEmpty(snapshot.Error)) StatusText = snapshot.Error;
+                else if (snapshot.Complete && StatusText == previousError) StatusText = "일시 중지 · 상태 확인 완료";
+                return;
+            }
             var now = _clock.GetUtcNow();
             var next = Jobs.Where(j => j.Status == JobStatus.Queued && (!j.ScheduledAt.HasValue || j.ScheduledAt <= now))
                 .OrderBy(j => j.ScheduledAt.HasValue ? 0 : 1)
@@ -382,7 +426,7 @@ public sealed class SchedulerEngine
                 return;
             }
             // Repeat the process snapshot immediately before crossing the launch boundary.
-            var finalSnapshot = await _probe.CaptureAsync(cancellationToken);
+            var finalSnapshot = await CaptureAsync(cancellationToken, interruptObservation);
             _monitoringSnapshot = finalSnapshot;
             LastCheckedAt = _clock.GetUtcNow();
             if (!IsArmed || !Document.Jobs.Contains(next) || next.Status != JobStatus.Queued ||
@@ -396,6 +440,8 @@ public sealed class SchedulerEngine
             }
             // Recheck shared configuration before consuming a queued job or creating its run record.
             _runner.ValidateConfiguration(Settings, next.Tool);
+            cancellationToken.ThrowIfCancellationRequested();
+            interruptObservation.ThrowIfCancellationRequested();
             next.Run = new RunRecord { CreatedAt = now };
             next.Run.DirectoryPath = Path.Combine(_store.DataDirectory, "runs", next.Run.Id.ToString("N"));
             next.Status = JobStatus.Starting;
@@ -416,7 +462,10 @@ public sealed class SchedulerEngine
                 Save();
             }
         }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested || interruptObservation.IsCancellationRequested)
+        {
+            _gate.Reset();
+        }
         catch (Exception ex)
         {
             IsArmed = false;

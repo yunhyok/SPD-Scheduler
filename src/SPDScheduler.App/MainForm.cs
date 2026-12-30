@@ -269,7 +269,8 @@ internal sealed class MainForm : Form
     {
         var button = new Button
         {
-            Text = text, AutoSize = true, MinimumSize = new Size(68, 31), Height = 31, FlatStyle = FlatStyle.Flat,
+            Text = text, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            MinimumSize = new Size(68, 31), FlatStyle = FlatStyle.Flat,
             Margin = new Padding(0, 0, 6, 6), Padding = new Padding(7, 0, 7, 0),
             BackColor = primary ? PrimaryColor : PanelColor, ForeColor = primary ? Color.White : TextColor,
             Cursor = Cursors.Hand, AccessibleName = text
@@ -349,7 +350,6 @@ internal sealed class MainForm : Form
             UpdateSelectionActionStates();
             return;
         }
-        queueSignature = signature;
         HashSet<Guid> selected = SelectedIds().ToHashSet();
         int scroll = grid.FirstDisplayedScrollingRowIndex;
         refreshingGrid = true;
@@ -383,6 +383,7 @@ internal sealed class MainForm : Form
         }
         grid.ResetMarquee();
         UpdateSelectionActionStates();
+        queueSignature = signature;
     }
 
     private void UpdateModeBadge(int activeCount, int attentionCount, int failedCount)
@@ -702,11 +703,28 @@ internal sealed class MainForm : Form
         if (picker.ShowDialog(this) == DialogResult.OK) await AddPathsAsync(picker.FileNames);
     }
 
-    private async Task AddPathsAsync(IEnumerable<string> paths)
+    internal async Task AddPathsAsync(IEnumerable<string> paths)
     {
         IReadOnlyList<string> rejected = [];
-        await command(() => rejected = engine.AddFiles(paths));
-        if (rejected.Count > 0 && !IsDisposed) ShowError("추가하지 못한 파일입니다. 파일 존재 여부, 확장자, 중복을 확인하세요.\n\n" + string.Join("\n", rejected.Take(8)) + (rejected.Count > 8 ? $"\n외 {rejected.Count - 8}개" : ""));
+        int first = 0, added = 0;
+        await command(() =>
+        {
+            first = engine.Jobs.Count;
+            rejected = engine.AddFiles(paths);
+            added = engine.Jobs.Count - first;
+        });
+        if (IsDisposed) return;
+        if (added > 0 && first < grid.Rows.Count)
+        {
+            grid.ClearSelection();
+            grid.CurrentCell = grid.Rows[first].Cells[0];
+            grid.Rows[first].Selected = true;
+            grid.Focus();
+            status.Text = $"파일 {added}개 추가 · {status.Text}";
+            toolTip.SetToolTip(status, status.Text);
+        }
+        if (rejected.Count > 0) ShowError($"파일 {added}개 추가 · {rejected.Count}개 제외\n\n" +
+            string.Join("\n", rejected.Take(8)) + (rejected.Count > 8 ? $"\n외 {rejected.Count - 8}개" : ""));
     }
 
     private async Task ScheduleAsync()
@@ -857,9 +875,7 @@ internal sealed class QueueGrid : DataGridView
         ColumnHeadersDefaultCellStyle = new DataGridViewCellStyle { BackColor = MainForm.PanelColor, ForeColor = MainForm.TextColor, Padding = new Padding(7, 0, 0, 0), SelectionBackColor = MainForm.PanelColor, SelectionForeColor = MainForm.TextColor };
         DefaultCellStyle = new DataGridViewCellStyle { BackColor = BackgroundColor, ForeColor = MainForm.TextColor, SelectionBackColor = Color.FromArgb(0x29, 0x4e, 0x7c), SelectionForeColor = Color.White, Padding = new Padding(7, 0, 5, 0), WrapMode = DataGridViewTriState.False };
         AlternatingRowsDefaultCellStyle = new DataGridViewCellStyle { BackColor = Color.FromArgb(0x22, 0x25, 0x2b), ForeColor = MainForm.TextColor, SelectionBackColor = Color.FromArgb(0x29, 0x4e, 0x7c), SelectionForeColor = Color.White, Padding = new Padding(7, 0, 5, 0), WrapMode = DataGridViewTriState.False };
-        ColumnHeadersHeight = 34;
         ColumnHeadersHeightSizeMode = DataGridViewColumnHeadersHeightSizeMode.DisableResizing;
-        RowTemplate.Height = 34;
         Columns.Add(new DataGridViewTextBoxColumn { Name = "File", HeaderText = "파일 이름", FillWeight = 64, MinimumWidth = 170, SortMode = DataGridViewColumnSortMode.NotSortable });
         Columns.Add(new DataGridViewTextBoxColumn { Name = "State", HeaderText = "상태", FillWeight = 16, MinimumWidth = 90, SortMode = DataGridViewColumnSortMode.NotSortable });
         Columns.Add(new DataGridViewTextBoxColumn { Name = "Schedule", HeaderText = "실행 예약", FillWeight = 23, MinimumWidth = 125, SortMode = DataGridViewColumnSortMode.NotSortable });
@@ -867,6 +883,9 @@ internal sealed class QueueGrid : DataGridView
         Columns[3].DisplayIndex = 1;
         Columns.Add(new DataGridViewTextBoxColumn { Name = "Threads", HeaderText = "스레드", FillWeight = 12, MinimumWidth = 70, SortMode = DataGridViewColumnSortMode.NotSortable });
         Columns[4].DisplayIndex = 2;
+        UpdateRowMetrics();
+        FontChanged += (_, _) => UpdateRowMetrics();
+        DpiChangedAfterParent += (_, _) => UpdateRowMetrics();
         AccessibleName = "SPD 작업 대기열";
         animation.Tick += (_, _) => AdvanceMarquee();
         VisibleChanged += (_, _) => { if (Visible) ResetMarquee(); else animation.Stop(); };
@@ -874,6 +893,14 @@ internal sealed class QueueGrid : DataGridView
         Resize += (_, _) => ResetMarquee();
         Scroll += (_, _) => { InvalidateColumn(0); EnsureAnimationRunning(); };
         CellPainting += PaintFileName;
+    }
+
+    private void UpdateRowMetrics()
+    {
+        int height = Math.Max(34, Font.Height + LogicalToDeviceUnits(8));
+        ColumnHeadersHeight = RowTemplate.Height = height;
+        foreach (DataGridViewRow row in Rows) row.Height = height;
+        Columns[3].MinimumWidth = LogicalToDeviceUnits(100);
     }
 
     public void ResetMarquee()

@@ -1,5 +1,7 @@
 using SPDScheduler.Tests;
+using System.Windows.Forms;
 
+Application.SetHighDpiMode(HighDpiMode.PerMonitorV2);
 var tests = SchedulerTests.All().Concat(IdleGateTests.All()).Concat(ScriptTests.All())
     .Concat(RunnerRecoveryTests.All()).Concat(LogEvidenceTests.All()).Concat(QueueValidationTests.All()).Concat(WorkerTests.All())
     .Concat(ProcessTreeTests.All()).Concat(SettingsMigrationTests.All()).Concat(StatusReaderTests.All()).Concat(BbsPolicyTests.All())

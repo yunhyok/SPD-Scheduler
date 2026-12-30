@@ -11,6 +11,7 @@ internal sealed class SchedulerContext : ApplicationContext
     private readonly NotifyIcon tray;
     private readonly System.Windows.Forms.Timer ticker = new() { Interval = 60_000 };
     private readonly CancellationTokenSource stopping = new();
+    private CancellationTokenSource? observation;
     private readonly SemaphoreSlim engineGate = new(1, 1);
     private readonly RegisteredWaitHandle showRegistration;
     private readonly Dictionary<Guid, JobStatus> lastJobStatuses = [];
@@ -21,10 +22,10 @@ internal sealed class SchedulerContext : ApplicationContext
     private bool initialized;
     private DateTimeOffset? nextCheckAt;
 
-    public SchedulerContext(QueueStore store, bool safeMode, bool show, EventWaitHandle signal)
+    public SchedulerContext(QueueStore store, bool safeMode, bool show, EventWaitHandle signal, IProcessProbe? probe = null)
     {
         engine = new SchedulerEngine(store, safeMode ? new SafeModeRunner() : new PowerSiRunner(),
-            safeMode ? new SafeModeProbe() : new WindowsProcessProbe());
+            probe ?? (safeMode ? new SafeModeProbe() : new WindowsProcessProbe()));
         window = new MainForm(engine, safeMode, RunCommandAsync, TickAsync, store.DataDirectory);
         _ = window.Handle;
         var menu = new ContextMenuStrip();
@@ -65,7 +66,7 @@ internal sealed class SchedulerContext : ApplicationContext
                 catch (InvalidOperationException) { }
             }
         }, null, Timeout.Infinite, false);
-        ticker.Tick += async (_, _) => await TickAsync();
+        ticker.Tick += async (_, _) => await PollAsync();
         window.BeginInvoke((Action)(async () =>
         {
             initialized = await RunCommandAsync(() => Task.Run(() => engine.InitializeAsync(stopping.Token), stopping.Token));
@@ -82,7 +83,7 @@ internal sealed class SchedulerContext : ApplicationContext
     private void OnPowerModeChanged(object? sender, PowerModeChangedEventArgs e)
     {
         if (e.Mode != PowerModes.Resume || exiting || !initialized || window.IsDisposed) return;
-        try { window.BeginInvoke((Action)(async () => await TickAsync())); }
+        try { window.BeginInvoke((Action)(async () => await PollAsync())); }
         catch (InvalidOperationException) { }
     }
 
@@ -119,7 +120,12 @@ internal sealed class SchedulerContext : ApplicationContext
             tray.ShowBalloonTip(5000, "SPD Scheduler · 대기열 완료", "예정된 모든 시뮬레이션 작업이 완료되었습니다.", ToolTipIcon.Info);
     }
 
-    private Task RunCommandAsync(Action command) => RunCommandAsync(() => { command(); return Task.CompletedTask; });
+    private Task RunCommandAsync(Action command)
+    {
+        // Yield read-only checks to user input. A launch, save or cleanup still owns the gate until it finishes.
+        observation?.Cancel();
+        return RunCommandAsync(() => { command(); return Task.CompletedTask; });
+    }
 
     private async Task<bool> RunCommandAsync(Func<Task> command)
     {
@@ -140,7 +146,7 @@ internal sealed class SchedulerContext : ApplicationContext
         {
             try
             {
-                if (!window.IsDisposed)
+                if (!exiting && !window.IsDisposed)
                 {
                     int interval = engine.Settings.PollIntervalMinutes * 60_000;
                     if (ticker.Interval != interval)
@@ -166,6 +172,15 @@ internal sealed class SchedulerContext : ApplicationContext
         return succeeded;
     }
 
+    private Task PollAsync()
+    {
+        if (exiting || tickPending || !initialized) return Task.CompletedTask;
+        if (engine.IsArmed || engine.Jobs.Count != 0) return TickAsync();
+        nextCheckAt = DateTimeOffset.Now.AddMilliseconds(ticker.Interval);
+        window.RefreshQueue(nextCheckAt);
+        return Task.CompletedTask;
+    }
+
     private async Task TickAsync()
     {
         if (tickPending || exiting || !initialized) return;
@@ -173,9 +188,12 @@ internal sealed class SchedulerContext : ApplicationContext
         ticker.Stop();
         nextCheckAt = null;
         window.RefreshQueue(nextCheckAt, tickPending);
-        try { await RunCommandAsync(() => Task.Run(() => engine.TickAsync(stopping.Token), stopping.Token)); }
+        using var check = new CancellationTokenSource();
+        observation = check;
+        try { await RunCommandAsync(() => Task.Run(() => engine.TickAsync(stopping.Token, check.Token), stopping.Token)); }
         finally
         {
+            observation = null;
             tickPending = false;
             if (!exiting)
             {
@@ -196,6 +214,7 @@ internal sealed class SchedulerContext : ApplicationContext
         SystemEvents.PowerModeChanged -= OnPowerModeChanged;
         showRegistration.Unregister(null);
         window.SetExiting();
+        // Observation waits are cancellable, but a process already launched must finish recording its PID.
         await engineGate.WaitAsync();
         try { if (initialized) engine.Save(); }
         catch (Exception ex) { window.ShowError($"마지막 상태를 저장하지 못했습니다.\n{ex.Message}"); }

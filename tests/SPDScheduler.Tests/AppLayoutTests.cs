@@ -13,6 +13,9 @@ internal static class AppLayoutTests
         yield return ("Thread context menu persists per-job choices and protects active jobs", () => OnSta(CheckThreadMenu));
         yield return ("Context menu and toolbar track selection state and reorder queued jobs", () => OnSta(CheckSelectionAndReorderMenu));
         yield return ("Visible empty grid handles adding first files without null-tag selection errors", () => OnSta(CheckVisibleEmptyGridAdd));
+        yield return ("Picker result and tray exit survive an unresponsive process check", () => OnSta(() => CheckStalledProbe("picker")));
+        yield return ("Explorer drop and tray exit survive an unresponsive process check", () => OnSta(() => CheckStalledProbe("drop")));
+        yield return ("Tray exit interrupts an unresponsive check without a pending edit", () => OnSta(() => CheckStalledProbe("exit")));
         yield return ("Explorer shell items and file lists drop onto the queue before and after tray restore", () => OnSta(CheckExplorerDrops));
         yield return ("Native file drops preserve paths longer than MAX_PATH", () => OnSta(FileDropTests.CheckLongPaths));
         yield return ("Settings dialog keeps controls visible at simulated layout scales", () => OnSta(CheckSettingsDialogLayout));
@@ -155,8 +158,8 @@ internal static class AppLayoutTests
                 int requiredWidth = toolbar.Controls.Cast<Control>().Sum(button => button.Width + button.Margin.Horizontal);
                 Check.Equal(requiredWidth <= availableWidth, add.Top == monitoring.Top,
                     $"{scale:P0} scale at {form.Size}: toolbar needs {requiredWidth}px for one row and has {availableWidth}px");
-                if (size == form.MinimumSize)
-                    Check.That(monitoring.Top > add.Top, "Toolbar should wrap at the minimum width");
+                Check.That(grid.RowTemplate.Height > grid.Font.Height && grid.ColumnHeadersHeight > grid.Font.Height,
+                    "Both row text and header text need vertical clearance");
             }
         }
     }
@@ -211,6 +214,7 @@ internal static class AppLayoutTests
         form.StartPosition = FormStartPosition.Manual;
         form.Location = new Point(-32000, -32000);
         form.Show();
+        form.Size = form.MinimumSize;
         try
         {
             var grid = Descendants(form).OfType<DataGridView>().Single();
@@ -218,6 +222,9 @@ internal static class AppLayoutTests
             var first = rig.Add("first-drop.spd");
             form.RefreshQueue();
             Check.Equal(1, grid.Rows.Count, "Adding first file to a visible empty grid must not fail on SelectionChanged");
+            Check.That(grid.Rows[0].Displayed && grid.Rows[0].Height > grid.Font.Height &&
+                grid.ColumnHeadersHeight > grid.Font.Height && grid.Height >= grid.ColumnHeadersHeight + 3 * grid.RowTemplate.Height,
+                $"First job must be readable at {grid.DeviceDpi} DPI in the smallest window ({grid.Height}px grid, {grid.Font.Height}px font)");
             Check.Equal(first.Id, (Guid)grid.Rows[0].Tag!, "Row tag is populated");
             var second = rig.Add("second-drop.spd");
             form.RefreshQueue();
@@ -232,6 +239,71 @@ internal static class AppLayoutTests
         finally
         {
             form.CloseForExit();
+        }
+    }
+
+    private static void CheckStalledProbe(string action)
+    {
+        using var rig = new TestRig();
+        using var signal = new EventWaitHandle(false, EventResetMode.AutoReset);
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        rig.Probe.BeforeCaptureAsync = _ =>
+        {
+            entered.TrySetResult();
+            if (action == "exit") release.Task.Wait(TimeSpan.FromSeconds(10));
+            return release.Task;
+        };
+        using var context = new SchedulerContext(rig.Store, true, false, signal, rig.Probe);
+        const System.Reflection.BindingFlags fields = System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance;
+        var form = (MainForm)typeof(SchedulerContext).GetField("window", fields)!.GetValue(context)!;
+        var tray = (NotifyIcon)typeof(SchedulerContext).GetField("tray", fields)!.GetValue(context)!;
+        form.ShowInTaskbar = false;
+        form.StartPosition = FormStartPosition.Manual;
+        form.Location = new Point(-32000, -32000);
+        var grid = Descendants(form).OfType<DataGridView>().Single();
+        var checkNow = Descendants(form).OfType<Button>().Single(button => button.Text == "지금 확인");
+        bool timedOut = false;
+        using var watchdog = new System.Windows.Forms.Timer { Interval = 12000 };
+        watchdog.Tick += (_, _) => { timedOut = true; context.ExitThread(); };
+        watchdog.Start();
+        Task? exercise = null;
+        form.BeginInvoke(() => exercise = ExerciseAsync());
+        Application.Run(context);
+        release.TrySetResult();
+        if (exercise?.IsFaulted == true) exercise.GetAwaiter().GetResult();
+        Check.That(!timedOut && exercise?.IsCompletedSuccessfully == true && form.IsDisposed && !tray.Visible,
+            "Tray exit must finish before the stalled check and remove the tray icon");
+        Check.Equal(action == "exit" ? 0 : 42, rig.Store.Load().Jobs.Count, "Keep the committed queue after exit");
+
+        async Task ExerciseAsync()
+        {
+            while (!checkNow.Enabled) await Task.Delay(10);
+            form.Reveal();
+            checkNow.PerformClick();
+            await entered.Task;
+            watchdog.Interval = 3000;
+            var exit = tray.ContextMenuStrip!.Items.Cast<ToolStripItem>().Single(item => item.Text == "종료");
+            if (action == "exit") { exit.PerformClick(); return; }
+            string path = rig.CreateFile("첫 번째 파일.SPD");
+            if (action == "drop")
+            {
+                var data = FileDropTests.ShellOnly(path);
+                var e = new DragEventArgs(data, 1, 0, 0, DragDropEffects.Copy, DragDropEffects.None);
+                ((IDropTarget)grid).OnDragDrop(e);
+                Check.Equal(DragDropEffects.Copy, e.Effect, "Accept the shell drop");
+            }
+            else await form.AddPathsAsync([path]);
+            while (grid.Rows.Count == 0) await Task.Delay(10);
+            Check.That(grid.Rows[0].Displayed && grid.Rows[0].Selected, "Show and select the first row automatically");
+            Check.Equal(path, rig.Store.Load().Jobs.Single().FilePath, "Persist the first row before shutdown");
+            watchdog.Interval = 12000;
+            var batch = Enumerable.Range(0, 40).Select(i => rig.CreateFile($"row {i}.spd")).ToArray();
+            await form.AddPathsAsync(batch);
+            await form.AddPathsAsync([rig.CreateFile("마지막.spd")]);
+            Check.That(grid.Rows[41].Displayed && grid.Rows[41].Selected && grid.SelectedRows.Count == 1,
+                "Bring new files into view even after restoring a long queue");
+            exit.PerformClick();
         }
     }
 
@@ -295,7 +367,7 @@ internal static class AppLayoutTests
             foreach (Control control in controls) _ = control.Handle;
             var grid = controls.OfType<DataGridView>().Single();
             var sizes = scale == 2F
-                ? new[] { form.Size, new Size(Math.Min(form.Width, 1024), Math.Min(form.Height, 768)) }
+                ? new[] { form.Size, new Size(Math.Min(form.Width, form.LogicalToDeviceUnits(1024)), Math.Min(form.Height, form.LogicalToDeviceUnits(768))) }
                 : new[] { form.Size, form.MinimumSize };
             foreach (Size size in sizes)
             {
